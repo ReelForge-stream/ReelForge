@@ -5,6 +5,7 @@ import { isDemo, maxBitrate, type PlaybackReport } from '../lib/api';
 import type { Item, MediaSource, MediaStream, TranscodingInfo } from '../lib/types';
 import { Art, Icon, epCode, useApi } from '../lib/ui';
 import { atEnd, chain, describePrefs, loadPrefs, savePrefs, setChain, showUpNext, type AutoplayPrefs } from '../lib/autoplay';
+import { nearestPlace, parsePlace, videoBox, type Place } from '../lib/videoPlace';
 
 const TICKS = 10_000_000;
 
@@ -87,6 +88,17 @@ export default function Player() {
   const [subSize, setSubSize] = useState(() => load('reelforge.subSize', 'm'));
   const [panel, setPanel] = useState<Panel>(null);
   const [lingered, setLingered] = useState(false); // paused for a while: show the "You're watching" screen
+  const [hideNow, setHideNow] = useState(false); // tapped the picture to hide everything
+  const tapShown = useRef(false); // were the controls showing when that tap started?
+  const tapTouch = useRef(false);
+  // ---------- where the picture sits (tall screens like an unfolded Fold) ----------
+  const viewport = useViewport();
+  const foldLine = useFoldLine();
+  const [aspect, setAspect] = useState(16 / 9);
+  const [place, setPlaceState] = useState<Place>(() => parsePlace(load('reelforge.videoPlace', 'middle')));
+  const [fill, setFillState] = useState(() => load('reelforge.videoFill', '0') === '1');
+  const [placeDrag, setPlaceDrag] = useState<number | null>(null);
+  const gripStart = useRef({ y: 0, top: 0 });
   // ---------- autoplay ----------
   const [prefs, setPrefs] = useState<AutoplayPrefs>(loadPrefs);
   const [dismissed, setDismissed] = useState(false); // closed the "Next episode" card: don't roll on
@@ -114,6 +126,7 @@ export default function Player() {
   const wakeTimer = useRef(0);
   const wake = useCallback(() => {
     setIdle(false);
+    setHideNow(false);
     setLingered(false);
     clearTimeout(wakeTimer.current);
     wakeTimer.current = window.setTimeout(() => setIdle(true), 3000);
@@ -401,7 +414,26 @@ export default function Player() {
   const isEp = item?.Type === 'Episode';
   const heading = item ? (isEp ? item.SeriesName ?? item.Name : item.Name) : '';
   const sub = item && isEp ? `${epCode(item).replace(/^S0?(\d+)E0?(\d+)$/, 'S$1:E$2')} “${item.Name}”` : '';
-  const showChrome = !idle || paused || !!error || !!panel;
+  const showChrome = !hideNow && (!idle || paused || !!error || !!panel || placeDrag != null);
+
+  // Tall screen: the picture can move to the top or bottom, and the controls fill the space it leaves.
+  const canMove = foldLine != null || videoBox(viewport.w, viewport.h, aspect, 'middle') != null;
+  const box = canMove ? videoBox(viewport.w, viewport.h, aspect, place, { fill, fold: foldLine, drag: placeDrag }) : null;
+  const setPlace = (p: Place) => {
+    setPlaceState(p);
+    save('reelforge.videoPlace', p);
+    wake();
+  };
+  const toggleFill = () => {
+    setFillState((f) => {
+      save('reelforge.videoFill', f ? '0' : '1');
+      return !f;
+    });
+    wake();
+  };
+  const videoStyle = box
+    ? { top: box.top, height: box.height, bottom: 'auto', objectFit: box.cover ? ('cover' as const) : ('contain' as const), transition: placeDrag != null ? 'none' : undefined }
+    : undefined;
 
   const subLabel = subIndex < 0 ? 'Off' : trackName(subTracks.find((s) => s.Index === subIndex));
   const audioLabel = trackName(audioTracks.find((s) => s.Index === currentAudio));
@@ -411,9 +443,15 @@ export default function Player() {
   const qualities = QUALITIES.filter((q, n) => n === 0 || !srcBitrate || q.bps < srcBitrate);
 
   return (
-    <div ref={root} className={`player subs-${subSize}${showChrome ? '' : ' idle'}${lingered ? ' lingered' : ''}`} onPointerDown={touched}>
+    <div
+      ref={root}
+      className={`player subs-${subSize}${showChrome ? '' : ' idle'}${lingered ? ' lingered' : ''}${box?.docked ? ' docked' : ''}${box ? ' placed' : ''}`}
+      style={box?.docked ? ({ ['--dock-top' as string]: `${box.dockTop}px`, ['--dock-h' as string]: `${box.dockHeight}px` }) : undefined}
+      onPointerDown={touched}
+    >
       <video
         ref={video}
+        style={videoStyle}
         playsInline
         crossOrigin="anonymous"
         onEnded={() => {
@@ -424,8 +462,26 @@ export default function Player() {
           } else if (action === 'ask') setAsking(true);
           else nav(-1);
         }}
-        onClick={toggle}
+        onPointerDown={(e) => {
+          tapShown.current = showChrome;
+          tapTouch.current = e.pointerType === 'touch' || e.pointerType === 'pen';
+        }}
+        onClick={() => {
+          // Mouse: click plays and pauses. Touch: a tap shows or hides the controls, like other video apps.
+          if (!tapTouch.current) return toggle();
+          if (panel) return setPanel(null);
+          if (tapShown.current) {
+            clearTimeout(wakeTimer.current);
+            setHideNow(true);
+            // Hidden controls on a phone mean watching: take the whole screen, status and navigation bars too
+            if (!document.fullscreenElement) root.current?.requestFullscreen?.({ navigationUI: 'hide' }).catch(() => undefined);
+          }
+        }}
         onDoubleClick={toggleFull}
+        onLoadedMetadata={(e) => {
+          const { videoWidth: w, videoHeight: h } = e.currentTarget;
+          if (w > 0 && h > 0) setAspect(w / h);
+        }}
         onPlay={() => setPaused(false)}
         onPause={() => setPaused(true)}
         onTimeUpdate={(e) => setTime(e.currentTarget.currentTime)}
@@ -447,6 +503,54 @@ export default function Player() {
       <button className="player-back" onClick={() => nav(-1)} aria-label="Back">
         <Icon.back />
       </button>
+
+      {canMove && (
+        <div className="player-place" role="group" aria-label="Picture position" onPointerDown={(e) => e.stopPropagation()}>
+          {foldLine == null && !fill && (
+            <>
+              <PlaceButton spot="top" on={place === 'top'} onClick={() => setPlace('top')} />
+              <PlaceButton spot="middle" on={place === 'middle'} onClick={() => setPlace('middle')} />
+              <PlaceButton spot="bottom" on={place === 'bottom'} onClick={() => setPlace('bottom')} />
+            </>
+          )}
+          <button className={`place-btn${fill ? ' on' : ''}`} onClick={toggleFill} aria-pressed={fill} aria-label={fill ? 'Show the whole picture' : 'Fill the screen (cuts off the sides)'} title={fill ? 'Show the whole picture' : 'Fill the screen'}>
+            {fill ? <Icon.exitFullscreen /> : <Icon.fullscreen />}
+          </button>
+        </div>
+      )}
+
+      {box && !box.cover && foldLine == null && (
+        <button
+          className={`player-grip${placeDrag != null ? ' dragging' : ''}`}
+          style={{ top: box.top + box.height - 34 }}
+          aria-label="Move the picture: drag up or down"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            clearTimeout(wakeTimer.current);
+            gripStart.current = { y: e.clientY, top: box.top };
+            setPlaceDrag(box.top);
+          }}
+          onPointerMove={(e) => {
+            if (placeDrag == null) return;
+            setPlaceDrag(gripStart.current.top + e.clientY - gripStart.current.y);
+          }}
+          onPointerUp={() => {
+            if (placeDrag == null) return;
+            setPlace(nearestPlace(Math.max(0, Math.min(box.free, placeDrag)), box.free));
+            setPlaceDrag(null);
+          }}
+          onPointerCancel={() => setPlaceDrag(null)}
+          onKeyDown={(e) => {
+            const order: Place[] = ['top', 'middle', 'bottom'];
+            const i = order.indexOf(place);
+            if (e.key === 'ArrowUp' && i > 0) { e.preventDefault(); setPlace(order[i - 1]); }
+            if (e.key === 'ArrowDown' && i < 2) { e.preventDefault(); setPlace(order[i + 1]); }
+          }}
+        >
+          <span aria-hidden="true" />
+        </button>
+      )}
 
       {reloading && (
         <div className="player-loading" role="status">
@@ -665,6 +769,72 @@ export default function Player() {
       </div>
     </div>
   );
+}
+
+/** Top, middle or bottom: a little screen with the picture drawn where it will go. */
+function PlaceButton({ spot, on, onClick }: { spot: Place; on: boolean; onClick: () => void }) {
+  const y = spot === 'top' ? 3 : spot === 'middle' ? 8 : 13;
+  const lines = spot === 'top' ? [16, 20] : spot === 'middle' ? [4, 20] : [4, 8];
+  const label = spot === 'top' ? 'Picture at the top' : spot === 'middle' ? 'Picture in the middle' : 'Picture at the bottom';
+  return (
+    <button className={`place-btn${on ? ' on' : ''}`} onClick={onClick} aria-pressed={on} aria-label={label} title={label}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect x="5" y={y} width="14" height="8" rx="1.5" />
+        {lines.map((ly) => <path key={ly} d={`M8 ${ly}h8`} />)}
+      </svg>
+    </button>
+  );
+}
+
+/** The window's size, kept current (rotating, unfolding, resizing). */
+function useViewport() {
+  const [vp, setVp] = useState(() => ({ w: window.innerWidth, h: window.innerHeight }));
+  useEffect(() => {
+    const on = () => setVp({ w: window.innerWidth, h: window.innerHeight });
+    window.addEventListener('resize', on);
+    window.visualViewport?.addEventListener('resize', on);
+    return () => {
+      window.removeEventListener('resize', on);
+      window.visualViewport?.removeEventListener('resize', on);
+    };
+  }, []);
+  return vp;
+}
+
+/**
+ * Where the crease is when a foldable is half-folded like a small laptop, in px from the top; null otherwise.
+ * Uses the browser's viewport segments (Chrome on Android) and falls back to the fold posture.
+ */
+function useFoldLine(): number | null {
+  const [line, setLine] = useState<number | null>(null);
+  useEffect(() => {
+    const w = window as unknown as {
+      viewport?: { segments?: { top: number; bottom: number; width: number }[] | null };
+      navigator: { devicePosture?: { type: string; addEventListener?: (t: string, f: () => void) => void; removeEventListener?: (t: string, f: () => void) => void } };
+    };
+    const read = () => {
+      try {
+        const segs = w.viewport?.segments;
+        if (segs && segs.length === 2 && segs[0].bottom <= segs[1].top + 1) return setLine(Math.round(segs[0].bottom));
+        const posture = w.navigator.devicePosture?.type;
+        if (posture === 'folded' && window.innerWidth > window.innerHeight) return setLine(Math.round(window.innerHeight / 2));
+      } catch {
+        /* not supported */
+      }
+      setLine(null);
+    };
+    read();
+    const mq = window.matchMedia?.('(vertical-viewport-segments: 2)');
+    mq?.addEventListener?.('change', read);
+    window.addEventListener('resize', read);
+    w.navigator.devicePosture?.addEventListener?.('change', read);
+    return () => {
+      mq?.removeEventListener?.('change', read);
+      window.removeEventListener('resize', read);
+      w.navigator.devicePosture?.removeEventListener?.('change', read);
+    };
+  }, []);
+  return line;
 }
 
 function Row({ label, value, onClick, disabled }: { label: string; value: string; onClick: () => void; disabled?: boolean }) {
