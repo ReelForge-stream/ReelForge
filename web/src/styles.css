@@ -157,7 +157,7 @@ p { margin: 0; }
 .player.idle { cursor: none; }
 .player-back, .player-method, .player-controls { transition: opacity 300ms; }
 .player.idle .player-back, .player.idle .player-method, .player.idle .player-controls { opacity: 0; pointer-events: none; }
-.player-back { position: absolute; top: 28px; left: 28px; z-index: 2; display: grid; place-items: center; width: 56px; height: 56px; border: 0; background: none; color: var(--fg); cursor: pointer; border-radius: 50%; }
+.player-back { position: absolute; top: 28px; left: 28px; z-index: 4; display: grid; place-items: center; width: 56px; height: 56px; border: 0; background: none; color: var(--fg); cursor: pointer; border-radius: 50%; }
 .player-back svg { width: 44px; height: 44px; transition: transform 150ms; }
 .player-back:hover svg { transform: scale(1.12); }
 .player-method { position: absolute; top: 44px; right: 32px; z-index: 2; font-size: 13px; color: rgba(232, 237, 242, 0.7); }
@@ -1345,3 +1345,35 @@ a.cast-card:hover .cast-name { color: var(--ember); }
   .tv-steps > li::before { left: 16px; top: 16px; }
 }
 .tv-app p a { color: var(--ember); text-decoration: underline; text-underline-offset: 3px; }
+
+/* Picture position on tall screens (an unfolded Fold, a phone held upright) */
+.player.placed video { transition: top 280ms cubic-bezier(0.2, 0.8, 0.2, 1), height 300ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.player.docked .player-controls {
+  inset: auto 0 auto 0; top: var(--dock-top); height: var(--dock-h); box-sizing: border-box;
+  display: flex; flex-direction: column; justify-content: center; gap: 8px;
+  padding: 20px clamp(16px, 4vw, 40px); background: var(--base);
+}
+.player.docked .pc-row { grid-template-columns: 1fr; justify-items: center; gap: 14px; }
+.player.docked .pc-title { order: -1; flex-direction: column; align-items: center; gap: 4px; white-space: normal; text-align: center; }
+.player.docked .pc-title strong { font-family: var(--display); font-size: 1.6rem; }
+.player.docked .pc-group { justify-content: center; flex-wrap: wrap; }
+.player-place, .player-grip { transition: opacity 300ms; }
+.player.idle .player-place, .player.idle .player-grip { opacity: 0; pointer-events: none; }
+.player.lingered .player-place, .player.lingered .player-grip { opacity: 0; }
+.player-place {
+  position: absolute; top: 28px; right: 24px; z-index: 3; display: flex; gap: 2px; padding: 3px;
+  border-radius: 26px; background: rgba(18, 25, 34, 0.82); border: 1px solid var(--line);
+}
+.place-btn { width: 46px; height: 40px; display: grid; place-items: center; border: 0; border-radius: 20px; background: transparent; color: var(--fg); cursor: pointer; }
+.place-btn svg { width: 22px; height: 22px; }
+.place-btn.on { background: var(--ember); color: var(--ember-ink, #17202A); }
+.place-btn:focus-visible { outline: 2px solid var(--ember); outline-offset: 2px; }
+.player-grip {
+  position: absolute; left: 50%; z-index: 3; width: 120px; height: 34px; margin-left: -60px; padding: 0;
+  border: 0; background: transparent; cursor: grab; touch-action: none; display: grid; place-items: center;
+}
+.player-grip span { width: 64px; height: 6px; border-radius: 3px; background: rgba(232, 237, 242, 0.75); transition: background 150ms; }
+.player-grip.dragging { cursor: grabbing; }
+.player-grip.dragging span, .player-grip:focus-visible span { background: var(--ember); }
+.player.placed .player-method { display: none; }
+@media (max-width: 600px) { .player-place { top: 12px; right: 8px; } }
