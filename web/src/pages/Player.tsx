@@ -498,7 +498,9 @@ export default function Player() {
         crossOrigin="anonymous"
         onEnded={() => {
           if (party) {
-            if (next) goTo(next.Id); // whoever finishes first takes everyone on
+            // Whoever finishes first takes everyone on; at the very end, everyone stops on the last frame
+            if (next) goTo(next.Id);
+            else party.control('pause', video.current?.duration ?? duration);
             return;
           }
           const action = atEnd(prefs, autoSoFar.current, !!next, dismissed);
@@ -824,7 +826,7 @@ export default function Player() {
                 {unread > 0 && <span className="party-unread" aria-hidden="true" />}
               </button>
             ) : (
-              !isDemo && (
+              !isDemo && !isGuest && (
                 <button className="pc-btn" onClick={startParty} aria-label="Start a watch party" title="Start a watch party">
                   <Icon.party />
                 </button>

@@ -45,11 +45,14 @@ export function useParty(api: Api, code: string | null): PartyApi | null {
   const seq = useRef(0);
   // After this viewer plays/pauses/seeks, the change shows at once; older news from the server mustn't undo it
   const inFlight = useRef({ count: 0, since: 0 });
+  const latest = useRef<PartySnapshot | null>(null); // the newest state the server has sent
+  const stopLoop = useRef<() => void>(() => undefined);
 
-  const apply = useCallback((s: PartySnapshot, fresh: PartyEvent[], fromControl = false) => {
+  const apply = useCallback((s: PartySnapshot, fresh: PartyEvent[]) => {
+    if (!latest.current || s.Seq >= latest.current.Seq) latest.current = s;
     // While this viewer's own changes are on their way, keep showing them (events still come through)
-    const holdOn = !fromControl && inFlight.current.count > 0 && Date.now() - inFlight.current.since < 4000;
-    if (!holdOn) setSnapshot((old) => (old && old.Seq > s.Seq ? old : s));
+    const holdOn = inFlight.current.count > 0 && Date.now() - inFlight.current.since < 4000;
+    if (!holdOn) setSnapshot(latest.current);
     const news = fresh.filter((e) => e.Seq > seq.current);
     if (news.length) {
       seq.current = Math.max(seq.current, ...news.map((e) => e.Seq));
@@ -60,9 +63,22 @@ export function useParty(api: Api, code: string | null): PartyApi | null {
   }, []);
 
   useEffect(() => {
+    // A new party (or none): start clean
+    setSnapshot(null);
+    setChat([]);
+    setFeed([]);
+    setEnded(false);
+    setError(null);
+    seq.current = 0;
+    latest.current = null;
+    inFlight.current = { count: 0, since: 0 };
     if (!code) return;
     const ctrl = new AbortController();
     let stopped = false;
+    stopLoop.current = () => {
+      stopped = true;
+      ctrl.abort();
+    };
 
     const measureClock = async () => {
       let best = Infinity;
@@ -149,13 +165,13 @@ export function useParty(api: Api, code: string | null): PartyApi | null {
         .control(code, action, Math.round(Math.max(0, seconds) * TICKS), itemId)
         .then((s) => {
           inFlight.current.count = Math.max(0, inFlight.current.count - 1);
-          // Only the answer to the latest change sets the state; earlier answers are already out of date
-          if (inFlight.current.count === 0) apply(s, s.Events, true);
-          else apply(s, s.Events, false); // held: a newer change is on its way
+          // Shown once nothing else of ours is on its way; whatever is newest wins (ours, or someone else's after it)
+          apply(s, s.Events);
         })
         .catch((e: Error) => {
           inFlight.current.count = Math.max(0, inFlight.current.count - 1);
           setError(e.message);
+          if (inFlight.current.count === 0 && latest.current) setSnapshot(latest.current); // undo the guess
         });
     },
     [api, code, apply],
@@ -178,6 +194,7 @@ export function useParty(api: Api, code: string | null): PartyApi | null {
     react: (emoji) => void api.party.react(code, emoji).catch(() => undefined),
     status: (seconds, buffering) => void api.party.status(code, Math.round(seconds * TICKS), buffering).catch(() => undefined),
     leave: async () => {
+      stopLoop.current(); // stop listening first, or the next poll would count as coming back
       await api.party.leave(code).catch(() => undefined);
     },
     end: async () => {

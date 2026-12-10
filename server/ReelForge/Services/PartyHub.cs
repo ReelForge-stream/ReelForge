@@ -23,6 +23,9 @@ public sealed class PartyMember
 
     public bool Left { get; set; }
 
+    /// <summary>Gets or sets a value indicating whether they pressed Leave (not just went quiet): no silent rejoin.</summary>
+    public bool LeftOnPurpose { get; set; }
+
     internal DateTimeOffset LastChatUtc { get; set; }
 
     internal DateTimeOffset LastReactUtc { get; set; }
@@ -113,12 +116,13 @@ public sealed class PartyHub
         }
     }
 
-    /// <summary>The libraries the party's title is in (guests get access to these only), or null if there's no such party.</summary>
-    public IReadOnlyList<Guid>? Libraries(string code)
+    /// <summary>The libraries guests get (the title's, as far as the host can see them) and who the host is; null if no such party.</summary>
+    public (IReadOnlyList<Guid> Libraries, Guid HostId)? GuestBasis(string code)
     {
         lock (_gate)
         {
-            return Find(code)?.Libraries;
+            var p = Find(code);
+            return p is null || p.Ended ? null : (p.Libraries, p.HostId);
         }
     }
 
@@ -147,7 +151,9 @@ public sealed class PartyHub
             {
                 if (m.Left)
                 {
+                    EnsureRoom(p);
                     m.Left = false;
+                    m.LeftOnPurpose = false;
                     p.Add("join", m.Name, userId, now);
                 }
 
@@ -155,10 +161,7 @@ public sealed class PartyHub
             }
             else
             {
-                if (p.Members.Values.Count(x => !x.Left) >= MaxMembers)
-                {
-                    throw new PartyException($"This party is full ({MaxMembers} people).", 409);
-                }
+                EnsureRoom(p);
 
                 p.Members[userId] = new PartyMember { UserId = userId, Name = name, IsGuest = isGuest, JoinedUtc = now, LastSeenUtc = now };
                 p.Add("join", name, userId, now);
@@ -297,6 +300,7 @@ public sealed class PartyHub
             if (p is not null && p.Members.TryGetValue(userId, out var m) && !m.Left)
             {
                 m.Left = true;
+                m.LeftOnPurpose = true;
                 p.Add("leave", m.Name, userId, _now());
             }
         }
@@ -333,12 +337,19 @@ public sealed class PartyHub
         lock (_gate)
         {
             var p = Require(code, allowEnded: true);
+            var m = Member(p, userId); // ended or not: only people who were in it
             if (!p.Ended)
             {
-                var m = Member(p, userId);
                 m.LastSeenUtc = _now();
                 if (m.Left)
                 {
+                    // Went quiet (phone slept) and came back: rejoin. Pressed Leave: stay out.
+                    if (m.LeftOnPurpose)
+                    {
+                        throw new PartyException("You left this party.", 403);
+                    }
+
+                    EnsureRoom(p);
                     m.Left = false;
                     p.Add("join", m.Name, userId, _now());
                 }
@@ -352,7 +363,12 @@ public sealed class PartyHub
             changed = p.Changed.Task;
         }
 
-        await Task.WhenAny(changed, Task.Delay(timeout, ct)).ConfigureAwait(false);
+        using (var wait = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            await Task.WhenAny(changed, Task.Delay(timeout, wait.Token)).ConfigureAwait(false);
+            await wait.CancelAsync().ConfigureAwait(false); // don't leave the timer running
+        }
+
         lock (_gate)
         {
             var p = Require(code, allowEnded: true);
@@ -427,6 +443,14 @@ public sealed class PartyHub
         p.Add("end", by, byId, now);
     }
 
+    private static void EnsureRoom(Party p)
+    {
+        if (p.Members.Values.Count(x => !x.Left) >= MaxMembers)
+        {
+            throw new PartyException($"This party is full ({MaxMembers} people).", 409);
+        }
+    }
+
     private Party? Find(string code) => _parties.TryGetValue(code ?? string.Empty, out var p) ? p : null;
 
     private Party Require(string code, bool allowEnded = false)
@@ -441,7 +465,7 @@ public sealed class PartyHub
     }
 
     private static PartyMember Member(Party p, Guid userId) =>
-        p.Members.TryGetValue(userId, out var m) ? m : throw new PartyException("Join the party first.", 403);
+        p.Members.TryGetValue(userId, out var m) && !m.LeftOnPurpose ? m : throw new PartyException("Join the party first.", 403);
 
     private PartySnapshot Snapshot(Party p, long afterSeq) => new(
         p.Code,

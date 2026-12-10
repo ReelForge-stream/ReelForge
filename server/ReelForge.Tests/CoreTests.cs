@@ -1192,6 +1192,48 @@ public class PartyHubTests
     }
 
     [Fact]
+    public async Task Leaving_on_purpose_stays_left_but_a_quiet_phone_rejoins()
+    {
+        var hub = Hub();
+        var host = Guid.NewGuid();
+        var sam = Guid.NewGuid();
+        var kim = Guid.NewGuid();
+        var p = hub.Create(host, "Cade", Guid.NewGuid(), 0, [Movies]);
+        hub.Join(p.Code, sam, "Sam", true);
+        hub.Join(p.Code, kim, "Kim", false);
+
+        hub.Leave(p.Code, sam);
+        var ex = await Assert.ThrowsAsync<PartyException>(() => hub.WaitAsync(p.Code, sam, 0, TimeSpan.FromMilliseconds(10), CancellationToken.None));
+        Assert.Equal(403, ex.Status);
+        Assert.Throws<PartyException>(() => hub.Chat(p.Code, sam, "still here?"));
+
+        // Kim's phone sleeps past the timeout, then wakes: back in without a fuss
+        _now = _now.AddSeconds(80);
+        hub.Status(p.Code, host, 0, false);
+        hub.Sweep();
+        var back = await hub.WaitAsync(p.Code, kim, 0, TimeSpan.FromMilliseconds(10), CancellationToken.None);
+        Assert.Contains(back.Members, m => m.Name == "Kim");
+        Assert.DoesNotContain(back.Members, m => m.Name == "Sam");
+
+        // Pressing Join again is a real rejoin
+        Assert.Contains(hub.Join(p.Code, sam, "Sam", true).Members, m => m.Name == "Sam");
+    }
+
+    [Fact]
+    public async Task An_ended_party_is_only_readable_by_its_members()
+    {
+        var hub = Hub();
+        var host = Guid.NewGuid();
+        var p = hub.Create(host, "Cade", Guid.NewGuid(), 0, [Movies]);
+        hub.Chat(p.Code, host, "secret plans");
+        hub.End(p.Code, host, false);
+        Assert.True((await hub.WaitAsync(p.Code, host, 0, TimeSpan.Zero, CancellationToken.None)).Ended);
+        var ex = await Assert.ThrowsAsync<PartyException>(() => hub.WaitAsync(p.Code, Guid.NewGuid(), 0, TimeSpan.Zero, CancellationToken.None));
+        Assert.Equal(403, ex.Status);
+        Assert.Null(hub.GuestBasis(p.Code));
+    }
+
+    [Fact]
     public void Guest_names_are_cleaned()
     {
         Assert.Equal("Alex", PartyGuests.CleanName("  Alex\u0007 "));

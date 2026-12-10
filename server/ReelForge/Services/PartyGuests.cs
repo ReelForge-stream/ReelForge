@@ -30,7 +30,9 @@ public sealed class PartyGuests : IHostedService, IDisposable
     private readonly string _path;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Queue<DateTimeOffset> _recent = new();
-    private List<PartyGuestRecord> _guests;
+    private readonly Dictionary<string, Queue<DateTimeOffset>> _recentByIp = new(StringComparer.Ordinal);
+    private readonly object _list = new(); // guards _guests (read on every party request)
+    private readonly List<PartyGuestRecord> _guests;
     private Timer? _timer;
 
     public PartyGuests(PartyHub hub, IUserManager users, ISessionManager sessions, ILogger<PartyGuests> logger)
@@ -41,16 +43,49 @@ public sealed class PartyGuests : IHostedService, IDisposable
         _logger = logger;
         _path = Path.Combine(Plugin.Instance?.DataDirectory ?? Path.GetTempPath(), "party-guests.json");
         _guests = Load();
-        _hub.Ended += code => _ = RemovePartyGuestsAsync(code);
+        _hub.Ended += code => _ = Task.Run(async () =>
+        {
+            try
+            {
+                await RemovePartyGuestsAsync(code).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "ReelForge: removing guests of party {Code} failed; the cleanup job retries", code);
+            }
+        });
     }
 
-    public bool IsGuest(Guid userId) => _guests.Any(g => g.UserId == userId);
+    public bool IsGuest(Guid userId) => GuestCode(userId) is not null;
+
+    /// <summary>The party a guest profile belongs to (it can't be used for any other), or null for a normal profile.</summary>
+    public string? GuestCode(Guid userId)
+    {
+        lock (_list)
+        {
+            return _guests.FirstOrDefault(g => g.UserId == userId)?.Code;
+        }
+    }
+
+    private List<PartyGuestRecord> Guests()
+    {
+        lock (_list)
+        {
+            return _guests.ToList();
+        }
+    }
 
     /// <summary>Makes a guest profile for <paramref name="name"/>, signs it in and adds it to the party.</summary>
     public async Task<(AuthenticationResult Auth, PartySnapshot Party)> CreateAsync(string code, string name, string? remoteIp)
     {
         name = CleanName(name);
-        var libraries = _hub.Libraries(code) ?? throw new PartyException("That watch party has ended or the code is wrong.", 404);
+        var basis = _hub.GuestBasis(code) ?? throw new PartyException("That watch party has ended or the code is wrong.", 404);
+        var host = _users.GetUserById(basis.HostId);
+        var hostPolicy = host is null ? null : _users.GetUserDto(host, remoteIp).Policy;
+        if (hostPolicy is null || hostPolicy.IsDisabled)
+        {
+            throw new PartyException("That watch party has ended or the code is wrong.", 404);
+        }
 
         await _gate.WaitAsync().ConfigureAwait(false);
         try
@@ -61,28 +96,61 @@ public sealed class PartyGuests : IHostedService, IDisposable
                 _recent.Dequeue();
             }
 
-            if (_recent.Count >= 15)
+            // Per address: a handful a minute (a family behind one router). Overall: a generous ceiling.
+            string ipKey = remoteIp ?? "?";
+            if (!_recentByIp.TryGetValue(ipKey, out var mine))
+            {
+                _recentByIp[ipKey] = mine = new Queue<DateTimeOffset>();
+            }
+
+            while (mine.Count > 0 && now - mine.Peek() > TimeSpan.FromMinutes(1))
+            {
+                mine.Dequeue();
+            }
+
+            foreach (var k in _recentByIp.Where(kv => kv.Value.Count == 0 && kv.Key != ipKey).Select(kv => kv.Key).ToList())
+            {
+                _recentByIp.Remove(k);
+            }
+
+            if (mine.Count >= 6 || _recent.Count >= 60)
             {
                 throw new PartyException("Too many people joined at once. Try again in a minute.", 429);
             }
 
-            if (_guests.Count(g => string.Equals(g.Code, code, StringComparison.OrdinalIgnoreCase)) >= MaxGuestsPerParty)
+            if (Guests().Count(g => string.Equals(g.Code, code, StringComparison.OrdinalIgnoreCase)) >= MaxGuestsPerParty)
             {
                 throw new PartyException("This party has as many guests as it can take.", 409);
             }
 
             _recent.Enqueue(now);
+            mine.Enqueue(now);
             string username = "rf-guest-" + RandomNumberGenerator.GetHexString(8, lowercase: true);
             string password = RandomNumberGenerator.GetHexString(32, lowercase: true);
             var user = await _users.CreateUserAsync(username).ConfigureAwait(false);
+            // Remember it straight away, so a crash part-way through still gets it deleted later
+            lock (_list)
+            {
+                _guests.Add(new PartyGuestRecord(user.Id, code.ToUpperInvariant(), name, now));
+            }
+
+            Save();
             try
             {
                 var policy = _users.GetUserDto(user, remoteIp).Policy;
+                policy.IsDisabled = true; // until it's fully set up
+                await _users.UpdatePolicyAsync(user.Id, policy).ConfigureAwait(false);
                 policy.IsAdministrator = false;
                 policy.IsHidden = true; // never on the "Who's watching?" screen
                 policy.IsDisabled = false;
                 policy.EnableAllFolders = false;
-                policy.EnabledFolders = libraries.ToArray();
+                policy.EnabledFolders = basis.Libraries.ToArray();
+                // A guest never gets more than the person who invited them: same age rating, tags, hours and remote access
+                policy.MaxParentalRating = hostPolicy.MaxParentalRating;
+                policy.BlockedTags = hostPolicy.BlockedTags;
+                policy.AllowedTags = hostPolicy.AllowedTags;
+                policy.BlockUnratedItems = hostPolicy.BlockUnratedItems;
+                policy.AccessSchedules = hostPolicy.AccessSchedules;
                 policy.EnableAllChannels = false;
                 policy.EnabledChannels = [];
                 policy.EnableAllDevices = true;
@@ -98,7 +166,7 @@ public sealed class PartyGuests : IHostedService, IDisposable
                 policy.EnableCollectionManagement = false;
                 policy.EnableSubtitleManagement = false;
                 policy.EnableLyricManagement = false;
-                policy.EnableRemoteAccess = true; // guests are often outside the house
+                policy.EnableRemoteAccess = hostPolicy.EnableRemoteAccess;
                 policy.EnableMediaPlayback = true;
                 policy.EnableAudioPlaybackTranscoding = true;
                 policy.EnableVideoPlaybackTranscoding = true;
@@ -118,17 +186,28 @@ public sealed class PartyGuests : IHostedService, IDisposable
                     RemoteEndPoint = remoteIp,
                 }).ConfigureAwait(false);
 
-                _guests.Add(new PartyGuestRecord(user.Id, code.ToUpperInvariant(), name, now));
-                Save();
                 var party = _hub.Join(code, user.Id, name, isGuest: true);
                 _logger.LogInformation("ReelForge: guest {Name} joined watch party {Code}", name, code);
                 return (auth, party);
             }
             catch
             {
-                await _users.DeleteUserAsync(user.Id).ConfigureAwait(false);
-                _guests.RemoveAll(g => g.UserId == user.Id);
-                Save();
+                try
+                {
+                    await _users.DeleteUserAsync(user.Id).ConfigureAwait(false);
+                    lock (_list)
+                    {
+                        _guests.RemoveAll(g => g.UserId == user.Id);
+                    }
+
+                    Save();
+                }
+                catch (Exception ex)
+                {
+                    // Stays on the list: the cleanup job tries again
+                    _logger.LogWarning(ex, "ReelForge: could not remove half-made guest {Id}", user.Id);
+                }
+
                 throw;
             }
         }
@@ -138,7 +217,16 @@ public sealed class PartyGuests : IHostedService, IDisposable
         }
     }
 
-    public string? GuestName(Guid userId) => _guests.FirstOrDefault(g => g.UserId == userId)?.Name;
+    public string? GuestName(Guid userId)
+    {
+        lock (_list)
+        {
+            return _guests.FirstOrDefault(g => g.UserId == userId)?.Name;
+        }
+    }
+
+    /// <summary>A guest pressed Leave: their profile goes now (a new one is made if they come back).</summary>
+    public Task RemoveGuestAsync(Guid userId) => IsGuest(userId) ? RemoveAsync(userId) : Task.CompletedTask;
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
@@ -176,7 +264,7 @@ public sealed class PartyGuests : IHostedService, IDisposable
             _hub.Sweep();
             var live = _hub.LiveCodes();
             var now = DateTimeOffset.UtcNow;
-            var stale = _guests.Where(g => !live.Contains(g.Code) || now - g.CreatedUtc > MaxGuestAge).Select(g => g.UserId).ToList();
+            var stale = Guests().Where(g => !live.Contains(g.Code) || now - g.CreatedUtc > MaxGuestAge).Select(g => g.UserId).ToList();
             foreach (var id in stale)
             {
                 await RemoveAsync(id).ConfigureAwait(false);
@@ -190,7 +278,7 @@ public sealed class PartyGuests : IHostedService, IDisposable
 
     private async Task RemovePartyGuestsAsync(string code)
     {
-        foreach (var g in _guests.Where(g => string.Equals(g.Code, code, StringComparison.OrdinalIgnoreCase)).ToList())
+        foreach (var g in Guests().Where(g => string.Equals(g.Code, code, StringComparison.OrdinalIgnoreCase)))
         {
             await RemoveAsync(g.UserId).ConfigureAwait(false);
         }
@@ -206,7 +294,11 @@ public sealed class PartyGuests : IHostedService, IDisposable
                 await _users.DeleteUserAsync(userId).ConfigureAwait(false); // also signs the guest out
             }
 
-            _guests.RemoveAll(g => g.UserId == userId);
+            lock (_list)
+            {
+                _guests.RemoveAll(g => g.UserId == userId);
+            }
+
             Save();
         }
         catch (Exception ex)
@@ -241,7 +333,7 @@ public sealed class PartyGuests : IHostedService, IDisposable
         try
         {
             string tmp = _path + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(_guests, Json));
+            File.WriteAllText(tmp, JsonSerializer.Serialize(Guests(), Json));
             File.Move(tmp, _path, overwrite: true);
         }
         catch (Exception ex)

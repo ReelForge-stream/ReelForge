@@ -20,6 +20,7 @@ function clock(sec: number): string {
 export function usePartySync(party: PartyApi | null, video: RefObject<HTMLVideoElement | null>, itemId: string, ready: boolean, onItem: (id: string) => void) {
   const [needsTap, setNeedsTap] = useState(false);
   const quietUntil = useRef(0); // our own play/pause/seek: don't report it back
+  const lastSeek = useRef(0);
   const partyRef = useRef(party);
   partyRef.current = party;
   const snap = party?.snapshot;
@@ -36,9 +37,15 @@ export function usePartySync(party: PartyApi | null, video: RefObject<HTMLVideoE
     const v = video.current;
     const s = p?.snapshot;
     if (!p || !v || !s || s.Ended || !ready || norm(s.ItemId) !== norm(itemId) || !(v.duration > 0) || v.readyState < 1) return;
-    const target = Math.min(targetSeconds(s, p.serverNow()), v.duration - 0.25);
+    if (v.seeking) return; // still getting there
+    const raw = targetSeconds(s, p.serverNow());
+    // Past the end: stay on the last frame, don't restart
+    if (v.ended && raw >= v.duration - 1) return;
+    const target = Math.min(raw, v.duration - 0.25);
     const step = syncStep(v.currentTime, target, s.Playing, v.paused);
-    if (step.seek != null) {
+    // A slow connection takes a while to land after a jump: give it time before jumping again
+    if (step.seek != null && Date.now() - lastSeek.current > 3000) {
+      lastSeek.current = Date.now();
       quietUntil.current = Date.now() + 1200;
       v.currentTime = step.seek;
     }

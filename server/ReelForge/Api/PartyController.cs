@@ -102,16 +102,25 @@ public sealed class PartyController : ControllerBase
     });
 
     [HttpPost("{code}/Join")]
-    public ActionResult<PartySnapshot> Join([FromRoute] string code) => RunSync(() => _hub.Join(code, UserId, DisplayName, _guests.IsGuest(UserId)));
+    public ActionResult<PartySnapshot> Join([FromRoute] string code) => RunSync(() =>
+    {
+        OwnParty(code);
+        return _hub.Join(code, UserId, DisplayName, _guests.IsGuest(UserId));
+    });
 
     /// <summary>Long-poll: returns as soon as something happens after <paramref name="after"/>, or after 25 seconds.</summary>
     [HttpGet("{code}/Events")]
     public Task<ActionResult<PartySnapshot>> Events([FromRoute] string code, [FromQuery] long after, CancellationToken ct) =>
-        Run(() => _hub.WaitAsync(code, UserId, after, PollTimeout, ct));
+        Run(() =>
+        {
+            OwnParty(code);
+            return _hub.WaitAsync(code, UserId, after, PollTimeout, ct);
+        });
 
     [HttpPost("{code}/Control")]
     public ActionResult<PartySnapshot> Control([FromRoute] string code, [FromBody] PartyControlRequest req) => RunSync(() =>
     {
+        OwnParty(code);
         IReadOnlyList<Guid>? itemLibraries = null;
         if (req.Action == "item" && req.ItemId is Guid id)
         {
@@ -122,18 +131,35 @@ public sealed class PartyController : ControllerBase
     });
 
     [HttpPost("{code}/Chat")]
-    public ActionResult Chat([FromRoute] string code, [FromBody] PartyTextRequest req) => RunVoid(() => _hub.Chat(code, UserId, req.Text ?? string.Empty));
+    public ActionResult Chat([FromRoute] string code, [FromBody] PartyTextRequest req) => RunVoid(() =>
+    {
+        OwnParty(code);
+        _hub.Chat(code, UserId, req.Text ?? string.Empty);
+    });
 
     [HttpPost("{code}/React")]
-    public ActionResult React([FromRoute] string code, [FromBody] PartyTextRequest req) => RunVoid(() => _hub.React(code, UserId, req.Text ?? string.Empty));
+    public ActionResult React([FromRoute] string code, [FromBody] PartyTextRequest req) => RunVoid(() =>
+    {
+        OwnParty(code);
+        _hub.React(code, UserId, req.Text ?? string.Empty);
+    });
 
     [HttpPost("{code}/Status")]
-    public ActionResult Status([FromRoute] string code, [FromBody] PartyStatusRequest req) => RunVoid(() => _hub.Status(code, UserId, req.PositionTicks, req.Buffering));
+    public ActionResult Status([FromRoute] string code, [FromBody] PartyStatusRequest req) => RunVoid(() =>
+    {
+        OwnParty(code);
+        _hub.Status(code, UserId, req.PositionTicks, req.Buffering);
+    });
 
     [HttpPost("{code}/Leave")]
-    public ActionResult Leave([FromRoute] string code)
+    public async Task<ActionResult> Leave([FromRoute] string code)
     {
         _hub.Leave(code, UserId);
+        if (string.Equals(_guests.GuestCode(UserId), code, StringComparison.OrdinalIgnoreCase))
+        {
+            await _guests.RemoveGuestAsync(UserId).ConfigureAwait(false);
+        }
+
         return NoContent();
     }
 
@@ -146,22 +172,34 @@ public sealed class PartyController : ControllerBase
         }
     });
 
-    /// <summary>The library folders an item is in (guest profiles get access to exactly these), or null if unknown.</summary>
+    /// <summary>A guest profile only works for the party it was made for.</summary>
+    private void OwnParty(string code)
+    {
+        var own = _guests.GuestCode(UserId);
+        if (own is not null && !string.Equals(own, code, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new PartyException("Join the party first.", 403);
+        }
+    }
+
+    /// <summary>
+    /// The library folders an item is in that the caller can see (guest profiles get access to exactly these), or
+    /// null if the caller can't see the item.
+    /// </summary>
     private IReadOnlyList<Guid>? Libraries(Guid itemId)
     {
         var item = _library.GetItemById(itemId);
-        if (item is null)
-        {
-            return null;
-        }
-
         var user = _users.GetUserById(UserId);
-        if (user is not null && !item.IsVisible(user))
+        if (item is null || user is null || !item.IsVisible(user))
         {
             return null;
         }
 
-        var folders = _library.GetCollectionFolders(item).Select(f => f.Id).ToList();
+        var policy = _users.GetUserDto(user, null).Policy;
+        var folders = _library.GetCollectionFolders(item)
+            .Select(f => f.Id)
+            .Where(id => policy.EnableAllFolders || policy.EnabledFolders.Contains(id))
+            .ToList();
         return folders.Count == 0 ? null : folders;
     }
 
