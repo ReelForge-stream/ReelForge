@@ -105,6 +105,55 @@ export interface Session {
   server: string;
   token: string;
   user: User;
+  /** Set for a temporary guest profile made from a watch-party invite link: it can only use that party. */
+  guest?: { code: string; name?: string };
+}
+
+// ---- Watch parties ----
+
+export interface PartyEvent {
+  Seq: number;
+  Type: 'state' | 'item' | 'chat' | 'reaction' | 'join' | 'leave' | 'end';
+  By: string;
+  ByUserId: string;
+  AtMs: number;
+  Text?: string | null;
+  Playing?: boolean | null;
+  PositionTicks?: number | null;
+  ItemId?: string | null;
+}
+
+export interface PartyMember {
+  UserId: string;
+  Name: string;
+  IsGuest: boolean;
+  IsHost: boolean;
+  PositionTicks: number;
+  Buffering: boolean;
+}
+
+export interface PartySnapshot {
+  Code: string;
+  ItemId: string;
+  HostUserId: string;
+  Playing: boolean;
+  PositionTicks: number;
+  UpdatedMs: number;
+  ServerTimeMs: number;
+  Seq: number;
+  Ended: boolean;
+  Events: PartyEvent[];
+  Members: PartyMember[];
+}
+
+export interface PartyPreview {
+  Code: string;
+  ItemId: string;
+  HostName: string;
+  People: number;
+  Title?: string | null;
+  Subtitle?: string | null;
+  BackdropItemId?: string | null;
 }
 
 // ---- Media Manager ----

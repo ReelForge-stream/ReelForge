@@ -35,6 +35,7 @@ import SettingsActivity, { WatchingBadge } from './settings/Activity';
 import Downloads from './pages/Downloads';
 import Person from './pages/Person';
 import LinkTv from './pages/LinkTv';
+import PartyJoin, { partyCodeFromPath } from './pages/PartyJoin';
 import { DownloadWatcher, useCanDownload } from './lib/download';
 import { InstallBanner, InstallMenuItem } from './lib/install';
 
@@ -46,6 +47,8 @@ export default function App() {
   // null = still checking; false = this server hasn't been set up yet
   const [setupDone, setSetupDone] = useState<boolean | null>(null);
   const [manual, setManual] = useState(false); // "Sign in another way" (profiles hidden from the picker)
+  const [partySignIn, setPartySignIn] = useState(false); // on an invite page, chose "Sign in instead" of joining as a guest
+  const partyLink = partyCodeFromPath(window.location.pathname) != null;
 
   useEffect(() => {
     if (isDemo) {
@@ -84,6 +87,8 @@ export default function App() {
               history.replaceState(null, '', '/reelforge/');
             }}
           />
+        ) : !api && partyLink && !partySignIn ? (
+          <PartyJoin onGuest={signIn} onSignIn={() => setPartySignIn(true)} />
         ) : !api ? (
           manual ? <Login onSignedIn={signIn} onBack={() => setManual(false)} /> : <Profiles onSignedIn={signIn} onManual={() => setManual(true)} />
         ) : (
@@ -105,10 +110,23 @@ function AppRoutes({ onSignOut }: { onSignOut: (switchTo?: string) => void }) {
   const isItem = location.pathname.startsWith('/item/');
   const pageLocation = background ?? (isItem ? ({ ...location, pathname: '/' } as Location) : location);
 
+  // A watch-party guest can only be in that party
+  const guest = api.session.guest;
+  if (guest) {
+    return (
+      <Routes>
+        <Route path="/play/:id" element={<Suspense fallback={<div className="player" />}><Player /></Suspense>} />
+        <Route path="/party/:code" element={<PartyJoin />} />
+        <Route path="*" element={<Navigate to={`/party/${guest.code}`} replace />} />
+      </Routes>
+    );
+  }
+
   return (
     <ItemMenuHost>
       <Routes location={pageLocation}>
         <Route path="/play/:id" element={<Suspense fallback={<div className="player" />}><Player /></Suspense>} />
+        <Route path="/party/:code" element={<PartyJoin />} />
         <Route element={<Shell onSignOut={onSignOut} />}>
           <Route index element={<Home />} />
           <Route path="library/:id" element={<Library />} />

@@ -94,6 +94,9 @@ public sealed class ServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<AgentRegistry>();
         serviceCollection.AddSingleton<RatingsService>();
         serviceCollection.AddSingleton<TvUpdater>();
+        serviceCollection.AddSingleton<PartyHub>();
+        serviceCollection.AddSingleton<PartyGuests>();
+        serviceCollection.AddHostedService(sp => sp.GetRequiredService<PartyGuests>());
         serviceCollection.AddSingleton<ConversionQueue>();
         serviceCollection.AddHostedService(sp => sp.GetRequiredService<ConversionQueue>());
         serviceCollection.AddSingleton<NetworkShares>();

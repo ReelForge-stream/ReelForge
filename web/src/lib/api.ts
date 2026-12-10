@@ -1,6 +1,7 @@
 import type {
   ActiveSession, ActivityEntry, AdminUser, DupGroup, HeldFile, Item, Job, MediaSource, Overview, ScheduledTask, Session, Settings,
   SpaceSaverResult, SystemInfo, User, UserPolicy, VirtualFolder, DownloadJob, DownloadOptions, WatchHistoryResult, SavingsResult, AgentsResult, TvsResult, Ratings,
+  PartySnapshot, PartyPreview,
 } from './types';
 import { demo } from './demo';
 import { describeDevice } from './device';
@@ -40,6 +41,35 @@ function authHeader(token?: string): string {
   ];
   if (token) parts.push(`Token="${token}"`);
   return `MediaBrowser ${parts.join(', ')}`;
+}
+
+/** The invite page, before anyone signs in: which party, whose, and what's on. */
+export async function partyPreview(server: string, code: string): Promise<PartyPreview> {
+  if (isDemo) return demo.handle('GET', `/ReelForge/Party/${code}/Preview`, undefined) as Promise<PartyPreview>;
+  const res = await fetch(`${server}/ReelForge/Party/${encodeURIComponent(code)}/Preview`, { headers: { Authorization: authHeader() } });
+  if (!res.ok) throw new ApiError(res.status, res.status === 404 ? 'That watch party has ended, or the code is wrong.' : `${res.status} ${res.statusText}`);
+  return res.json();
+}
+
+/** Joins a party from an invite link without an account: the server makes a temporary guest profile. */
+export async function joinPartyAsGuest(server: string, code: string, name: string): Promise<Session> {
+  if (isDemo) return { ...demo.session, guest: { code } };
+  const res = await fetch(`${server}/ReelForge/Party/${encodeURIComponent(code)}/Guest`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: authHeader() },
+    body: JSON.stringify({ Name: name }),
+  });
+  if (!res.ok) {
+    let msg = `${res.status} ${res.statusText}`;
+    try {
+      msg = ((await res.json()) as { error?: string }).error ?? msg;
+    } catch {
+      /* no body */
+    }
+    throw new ApiError(res.status, msg);
+  }
+  const data = (await res.json()) as { AccessToken: string; User: User };
+  return { server, token: data.AccessToken, user: data.User, guest: { code: code.toUpperCase(), name } };
 }
 
 export class ApiError extends Error {
@@ -104,10 +134,11 @@ export class Api {
     return !!this.session.user.Policy?.IsAdministrator;
   }
 
-  private async req<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async req<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     if (isDemo) return demo.handle(method, path, body) as Promise<T>;
     const res = await fetch(`${this.session.server}${path}`, {
       method,
+      signal,
       headers: {
         Authorization: authHeader(this.session.token),
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
@@ -272,6 +303,23 @@ export class Api {
     if (userId && userId !== this.userId) q.set('userId', userId);
     return this.post<boolean>(`/QuickConnect/Authorize?${q}`);
   }
+
+  /** Watch parties (see lib/party.ts). */
+  party = {
+    create: (ItemId: string, PositionTicks: number) => this.post<PartySnapshot>('/ReelForge/Party', { ItemId, PositionTicks }),
+    join: (code: string) => this.post<PartySnapshot>(`/ReelForge/Party/${encodeURIComponent(code)}/Join`),
+    events: (code: string, after: number, signal: AbortSignal) =>
+      this.req<PartySnapshot>('GET', `/ReelForge/Party/${encodeURIComponent(code)}/Events?after=${after}`, undefined, signal),
+    time: () => this.get<{ ServerTimeMs: number }>('/ReelForge/Party/Time'),
+    control: (code: string, Action: 'play' | 'pause' | 'seek' | 'item', PositionTicks: number, ItemId?: string) =>
+      this.post<PartySnapshot>(`/ReelForge/Party/${encodeURIComponent(code)}/Control`, { Action, PositionTicks, ItemId }),
+    chat: (code: string, Text: string) => this.post(`/ReelForge/Party/${encodeURIComponent(code)}/Chat`, { Text }),
+    react: (code: string, Text: string) => this.post(`/ReelForge/Party/${encodeURIComponent(code)}/React`, { Text }),
+    status: (code: string, PositionTicks: number, Buffering: boolean) =>
+      this.post(`/ReelForge/Party/${encodeURIComponent(code)}/Status`, { PositionTicks, Buffering }),
+    leave: (code: string) => this.post(`/ReelForge/Party/${encodeURIComponent(code)}/Leave`),
+    end: (code: string) => this.del(`/ReelForge/Party/${encodeURIComponent(code)}`),
+  };
 
   /** The TV app download that matches this server's version ("Get the TV app"). */
   tvApp() {
