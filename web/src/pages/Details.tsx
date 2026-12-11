@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import type { Item } from '../lib/types';
+import { isDemo } from '../lib/api';
 import { publishItem, useItemMenu, useLiveItem, useMenuTrigger, useOnItemUpdated } from '../lib/itemMenu';
 import { Art, Icon, isRecent, useApi, useAsync, useDetailsLink, useToast } from '../lib/ui';
 import { useCanDownload } from '../lib/download';
@@ -104,6 +105,24 @@ function DetailsBody({ item }: { item: Item }) {
               <Icon.play />
               {resumable ? 'Resume' : 'Play'}
             </button>
+            {playTarget && !isDemo && (
+              <button
+                className="circle-btn"
+                aria-label="Start a watch party"
+                title="Watch party: watch together with friends, in sync"
+                onClick={async () => {
+                  try {
+                    const start = playTarget === item.Id && resumable ? item.UserData?.PlaybackPositionTicks ?? 0 : 0;
+                    const p = await api.party.create(playTarget, start);
+                    nav(`/play/${playTarget}?party=${p.Code}&invite=1`);
+                  } catch (e) {
+                    toast((e as Error).message);
+                  }
+                }}
+              >
+                <Icon.party />
+              </button>
+            )}
             <button className={`circle-btn${fav ? ' on' : ''}`} aria-pressed={fav} aria-label={fav ? 'Remove from My List' : 'Add to My List'} title={fav ? 'Remove from My List' : 'Add to My List'} onClick={toggleFav}>
               {fav ? <Icon.check /> : <Icon.plus />}
             </button>

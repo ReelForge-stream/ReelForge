@@ -6,6 +6,9 @@ import type { Item, MediaSource, MediaStream, TranscodingInfo } from '../lib/typ
 import { Art, Icon, epCode, useApi } from '../lib/ui';
 import { atEnd, chain, describePrefs, loadPrefs, savePrefs, setChain, showUpNext, type AutoplayPrefs } from '../lib/autoplay';
 import { nearestPlace, parsePlace, videoBox, type Place } from '../lib/videoPlace';
+import { targetSeconds, useParty } from '../lib/party';
+import { saveSession } from '../lib/api';
+import { PartyOverlay, PartyPanel, usePartySync } from '../player/Party';
 
 const TICKS = 10_000_000;
 
@@ -63,6 +66,14 @@ export default function Player() {
   const location = useLocation();
   const video = useRef<HTMLVideoElement>(null);
   const root = useRef<HTMLDivElement>(null);
+  // ---------- watch party (?party=CODE) ----------
+  const partyCode = params.get('party');
+  const party = useParty(api, partyCode);
+  const isGuest = !!api.session.guest;
+  const [partyOpen, setPartyOpen] = useState(() => params.get('invite') === '1');
+  const [chatSeen, setChatSeen] = useState(0);
+  const partyAt = useRef<() => number | null>(() => null);
+  partyAt.current = () => (party?.snapshot ? targetSeconds(party.snapshot, party.serverNow()) : null);
 
   const [item, setItem] = useState<Item | null>(null);
   const [next, setNext] = useState<Item | null>(null);
@@ -200,7 +211,8 @@ export default function Player() {
 
     (async () => {
       try {
-        const startSec = resumeAt.current ?? (fromStart ? 0 : (item.UserData?.PlaybackPositionTicks ?? 0) / TICKS);
+        // In a party, start where everyone is
+        const startSec = (partyCode ? partyAt.current() : null) ?? resumeAt.current ?? (fromStart ? 0 : (item.UserData?.PlaybackPositionTicks ?? 0) / TICKS);
         resumeAt.current = null;
         const info = await api.playbackInfo(id, {
           mediaSourceId: sourceId.current,
@@ -245,7 +257,8 @@ export default function Player() {
         }
         v.playbackRate = speed;
         v.addEventListener('playing', () => setReloading(false), { once: true });
-        await v.play().catch(() => setReloading(false));
+        if (partyCode) setReloading(false); // the party decides when to play
+        else await v.play().catch(() => setReloading(false));
 
         report = {
           ItemId: id,
@@ -349,6 +362,34 @@ export default function Player() {
     save('reelforge.subSize', s);
   };
 
+  // ---------- party sync ----------
+  const sync = usePartySync(party, video, id, !!method && !error, (newId) => nav(`/play/${newId}?party=${partyCode}`, { replace: true }));
+  /** Next episode: in a party, everyone goes. */
+  const goTo = (nextId: string, state?: unknown) => {
+    if (party) party.control('item', 0, nextId);
+    else nav(`/play/${nextId}`, { replace: true, state });
+  };
+  const leaveParty = async () => {
+    if (party) await party.leave();
+    if (isGuest) {
+      saveSession(null);
+      window.location.assign(`/reelforge/party/${partyCode}?left=1`);
+    } else nav(`/play/${id}`, { replace: true });
+  };
+  const startParty = async () => {
+    try {
+      const p = await api.party.create(id, Math.round((video.current?.currentTime ?? time) * TICKS));
+      setPartyOpen(true);
+      nav(`/play/${id}?party=${p.Code}&invite=1`, { replace: true });
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+  useEffect(() => {
+    if (partyOpen && party) setChatSeen(party.chat.length);
+  }, [partyOpen, party?.chat.length]);
+  const unread = party && !partyOpen ? Math.max(0, party.chat.length - chatSeen) : 0;
+
   // ---------- transport ----------
   const toggle = () => {
     const el = video.current;
@@ -362,6 +403,7 @@ export default function Player() {
     if (!el || !duration) return;
     el.currentTime = Math.max(0, Math.min(duration - 0.5, sec));
     setTime(el.currentTime);
+    if (party) sync.seek(el.currentTime);
   };
   const skip = (d: number) => seekTo((video.current?.currentTime ?? time) + d);
   const setVol = (x: number) => {
@@ -445,7 +487,7 @@ export default function Player() {
   return (
     <div
       ref={root}
-      className={`player subs-${subSize}${showChrome ? '' : ' idle'}${lingered ? ' lingered' : ''}${box?.docked ? ' docked' : ''}${box ? ' placed' : ''}`}
+      className={`player subs-${subSize}${showChrome ? '' : ' idle'}${lingered ? ' lingered' : ''}${box?.docked ? ' docked' : ''}${box ? ' placed' : ''}${party && partyOpen && !party.ended ? ' party-open' : ''}`}
       style={box?.docked ? ({ ['--dock-top' as string]: `${box.dockTop}px`, ['--dock-h' as string]: `${box.dockHeight}px` }) : undefined}
       onPointerDown={touched}
     >
@@ -455,10 +497,16 @@ export default function Player() {
         playsInline
         crossOrigin="anonymous"
         onEnded={() => {
+          if (party) {
+            // Whoever finishes first takes everyone on; at the very end, everyone stops on the last frame
+            if (next) goTo(next.Id);
+            else party.control('pause', video.current?.duration ?? duration);
+            return;
+          }
           const action = atEnd(prefs, autoSoFar.current, !!next, dismissed);
           if (action === 'next' && next) {
             setChain(autoSoFar.current + 1);
-            nav(`/play/${next.Id}`, { replace: true, state: { autoplay: true } });
+            goTo(next.Id, { autoplay: true });
           } else if (action === 'ask') setAsking(true);
           else nav(-1);
         }}
@@ -577,7 +625,7 @@ export default function Player() {
             <span className="up-next-kicker">Next episode in {Math.max(0, Math.ceil(duration - time))}</span>
             <strong>{epCode(next).replace(/^S0?(\d+)E0?(\d+)$/, 'S$1:E$2')} · {next.Name}</strong>
             <div className="up-next-actions">
-              <button className="btn primary sm" onClick={() => nav(`/play/${next.Id}`, { replace: true })}>
+              <button className="btn primary sm" onClick={() => goTo(next.Id)}>
                 <Icon.play />
                 Play now
               </button>
@@ -593,7 +641,7 @@ export default function Player() {
           {next && <p className="muted">Up next: {epCode(next).replace(/^S0?(\d+)E0?(\d+)$/, 'S$1:E$2')} · {next.Name}</p>}
           <div className="still-actions">
             {next && (
-              <button className="btn primary" autoFocus onClick={() => nav(`/play/${next.Id}`, { replace: true })}>
+              <button className="btn primary" autoFocus onClick={() => goTo(next.Id)}>
                 <Icon.play />
                 Continue watching
               </button>
@@ -601,6 +649,32 @@ export default function Player() {
             <button className="btn ghost" onClick={() => (item.SeriesId ? nav(`/item/${item.SeriesId}`, { replace: true }) : nav(-1))}>Back to the show</button>
           </div>
         </div>
+      )}
+
+      {party && (
+        <PartyOverlay
+          party={party}
+          panelOpen={partyOpen}
+          needsTap={sync.needsTap}
+          onTapToPlay={sync.tapToPlay}
+          isGuest={isGuest}
+          onDone={() => {
+            if (isGuest) {
+              saveSession(null);
+              window.location.assign(`/reelforge/party/${partyCode}?left=1`);
+            } else nav(`/play/${id}`, { replace: true });
+          }}
+        />
+      )}
+      {party && partyOpen && !party.ended && (
+        <PartyPanel
+          party={party}
+          myId={api.userId}
+          isHost={!!party.snapshot && party.snapshot.HostUserId.replace(/-/g, '').toLowerCase() === api.userId.replace(/-/g, '').toLowerCase()}
+          isGuest={isGuest}
+          onClose={() => setPartyOpen(false)}
+          onLeave={leaveParty}
+        />
       )}
 
       {panel && (
@@ -611,7 +685,7 @@ export default function Player() {
               <Row label="Subtitles" value={subLabel} onClick={() => setPanel('subs')} disabled={!subTracks.length} />
               <Row label="Audio" value={audioLabel} onClick={() => setPanel('audio')} disabled={audioTracks.length < 2} />
               <Row label="Quality" value={quality.bps === QUALITIES[0].bps ? 'Original' : `${quality.label} · ${quality.sub}`} onClick={() => setPanel('quality')} />
-              <Row label="Speed" value={speed === 1 ? 'Normal' : `${speed}×`} onClick={() => setPanel('speed')} />
+              {!party && <Row label="Speed" value={speed === 1 ? 'Normal' : `${speed}×`} onClick={() => setPanel('speed')} />}
               {isEp && <Row label="Autoplay next episode" value={describePrefs(prefs)} onClick={() => setPanel('autoplay')} />}
               <Row label="Playback info" value={methodLabel(method)} onClick={() => setPanel('info')} />
             </>
@@ -741,11 +815,24 @@ export default function Player() {
 
           <div className="pc-group">
             {next && (
-              <button className="pc-btn" onClick={() => nav(`/play/${next.Id}`, { replace: true })} aria-label={`Next episode: ${next.Name}`} title={`Next episode: ${next.Name}`}>
+              <button className="pc-btn" onClick={() => goTo(next.Id)} aria-label={`Next episode: ${next.Name}`} title={`Next episode: ${next.Name}`}>
                 <Icon.next />
               </button>
             )}
-            {isEp && item?.SeriesId && (
+            {party ? (
+              <button className={`pc-btn party-btn${partyOpen ? ' on' : ''}`} onClick={() => setPartyOpen((o) => !o)} aria-label={`Watch party: ${party.members.length} watching${unread ? `, ${unread} new messages` : ''}`} title="Watch party" aria-expanded={partyOpen}>
+                <Icon.party />
+                <span className="party-count">{party.members.length}</span>
+                {unread > 0 && <span className="party-unread" aria-hidden="true" />}
+              </button>
+            ) : (
+              !isDemo && !isGuest && (
+                <button className="pc-btn" onClick={startParty} aria-label="Start a watch party" title="Start a watch party">
+                  <Icon.party />
+                </button>
+              )
+            )}
+            {isEp && item?.SeriesId && !isGuest && (
               <button className="pc-btn" onClick={() => nav(`/item/${item.SeriesId}`)} aria-label="Episodes" title="Episodes">
                 <Icon.episodes />
               </button>

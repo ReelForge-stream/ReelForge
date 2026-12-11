@@ -1064,3 +1064,180 @@ public class TvUpdaterTests
         Assert.Equal("Install Failure: Compilation Failed.", newer.Message);
     }
 }
+
+public class PartyHubTests
+{
+    private static readonly Guid Movies = Guid.NewGuid();
+    private static readonly Guid Shows = Guid.NewGuid();
+    private DateTimeOffset _now = new(2026, 12, 9, 20, 0, 0, TimeSpan.Zero);
+
+    private PartyHub Hub() => new(() => _now);
+
+    [Fact]
+    public void Anyone_can_play_pause_and_seek_and_everyone_sees_who()
+    {
+        var hub = Hub();
+        var host = Guid.NewGuid();
+        var friend = Guid.NewGuid();
+        var p = hub.Create(host, "Cade", Guid.NewGuid(), 0, [Movies]);
+        Assert.Matches("^[A-HJ-KM-NP-Z2-9]{6}$", p.Code);
+        hub.Join(p.Code, friend, "Alex", isGuest: true);
+
+        _now = _now.AddSeconds(5);
+        var s = hub.Control(p.Code, friend, "play", 120_000_000);
+        Assert.True(s.Playing);
+        Assert.Equal(120_000_000, s.PositionTicks);
+        Assert.Equal(_now.ToUnixTimeMilliseconds(), s.UpdatedMs);
+        var ev = Assert.Single(s.Events);
+        Assert.Equal(("state", "Alex"), (ev.Type, ev.By));
+
+        s = hub.Control(p.Code, host, "pause", 150_000_000);
+        Assert.False(s.Playing);
+        Assert.Equal(2, s.Members.Count);
+        Assert.Contains(s.Members, m => m.Name == "Alex" && m.IsGuest);
+    }
+
+    [Fact]
+    public async Task Long_poll_wakes_up_when_something_happens()
+    {
+        var hub = Hub();
+        var host = Guid.NewGuid();
+        var p = hub.Create(host, "Cade", Guid.NewGuid(), 0, [Movies]);
+        var wait = hub.WaitAsync(p.Code, host, p.Seq, TimeSpan.FromSeconds(10), CancellationToken.None);
+        Assert.False(wait.IsCompleted);
+        hub.Chat(p.Code, host, "  popcorn ready?  ");
+        var s = await wait.WaitAsync(TimeSpan.FromSeconds(2));
+        var chat = Assert.Single(s.Events);
+        Assert.Equal(("chat", "popcorn ready?"), (chat.Type, chat.Text));
+
+        // Nothing new: returns empty after the timeout
+        var quiet = await hub.WaitAsync(p.Code, host, s.Seq, TimeSpan.FromMilliseconds(50), CancellationToken.None);
+        Assert.Empty(quiet.Events);
+    }
+
+    [Fact]
+    public void Strangers_and_unknown_actions_are_refused()
+    {
+        var hub = Hub();
+        var p = hub.Create(Guid.NewGuid(), "Cade", Guid.NewGuid(), 0, [Movies]);
+        Assert.Equal(403, Assert.Throws<PartyException>(() => hub.Control(p.Code, Guid.NewGuid(), "play", 0)).Status);
+        Assert.Equal(404, Assert.Throws<PartyException>(() => hub.Join("ZZZZZZ", Guid.NewGuid(), "X", false)).Status);
+        var host = hub.Preview(p.Code);
+        Assert.Equal("Cade", host!.Value.HostName);
+        Assert.Throws<PartyException>(() => hub.React(p.Code, p.HostUserId, "<script>"));
+    }
+
+    [Fact]
+    public void Next_episode_moves_everyone_but_stays_in_the_guests_libraries()
+    {
+        var hub = Hub();
+        var host = Guid.NewGuid();
+        var ep2 = Guid.NewGuid();
+        var p = hub.Create(host, "Cade", Guid.NewGuid(), 0, [Shows]);
+        var s = hub.Control(p.Code, host, "item", 999, ep2, [Shows]);
+        Assert.Equal(ep2, s.ItemId);
+        Assert.True(s.Playing);
+        Assert.Equal(0, s.PositionTicks);
+        Assert.Equal("item", s.Events.Single().Type);
+
+        // Both players reach the end at once: the second request changes nothing
+        var again = hub.Control(p.Code, host, "item", 0, ep2, [Shows]);
+        Assert.Equal(s.Seq, again.Seq);
+
+        var ex = Assert.Throws<PartyException>(() => hub.Control(p.Code, host, "item", 0, Guid.NewGuid(), [Movies]));
+        Assert.Contains("same library", ex.Message);
+    }
+
+    [Fact]
+    public void Only_the_host_ends_it_and_empty_parties_close_themselves()
+    {
+        var hub = Hub();
+        var host = Guid.NewGuid();
+        var friend = Guid.NewGuid();
+        var ended = new List<string>();
+        hub.Ended += ended.Add;
+        var p = hub.Create(host, "Cade", Guid.NewGuid(), 0, [Movies]);
+        hub.Join(p.Code, friend, "Alex", false);
+        Assert.Equal(403, Assert.Throws<PartyException>(() => hub.End(p.Code, friend, isAdmin: false)).Status);
+
+        // Alex's browser stops checking in: dropped after a while, Cade stays
+        _now = _now.AddSeconds(50);
+        hub.Status(p.Code, host, 0, false);
+        _now = _now.AddSeconds(40);
+        hub.Sweep();
+        var s = hub.Join(p.Code, host, "Cade", false);
+        Assert.Single(s.Members);
+        Assert.Contains(s.Events, e => e.Type == "leave" && e.By == "Alex");
+
+        // Nobody around for half an hour: the party ends and its guests can go
+        _now = _now.AddMinutes(31);
+        hub.Sweep();
+        Assert.Equal([p.Code], ended);
+        Assert.DoesNotContain(p.Code, hub.LiveCodes());
+        Assert.Equal(410, Assert.Throws<PartyException>(() => hub.Chat(p.Code, host, "hi")).Status);
+    }
+
+    [Fact]
+    public void Chat_is_trimmed_capped_and_rate_limited()
+    {
+        var hub = Hub();
+        var host = Guid.NewGuid();
+        var p = hub.Create(host, "Cade", Guid.NewGuid(), 0, [Movies]);
+        hub.Chat(p.Code, host, new string('a', 900));
+        Assert.Equal(429, Assert.Throws<PartyException>(() => hub.Chat(p.Code, host, "again")).Status);
+        _now = _now.AddSeconds(1);
+        hub.Chat(p.Code, host, "ok");
+        var s = hub.Join(p.Code, host, "Cade", false);
+        Assert.Equal(PartyHub.MaxChat, s.Events.First(e => e.Type == "chat").Text!.Length);
+    }
+
+    [Fact]
+    public async Task Leaving_on_purpose_stays_left_but_a_quiet_phone_rejoins()
+    {
+        var hub = Hub();
+        var host = Guid.NewGuid();
+        var sam = Guid.NewGuid();
+        var kim = Guid.NewGuid();
+        var p = hub.Create(host, "Cade", Guid.NewGuid(), 0, [Movies]);
+        hub.Join(p.Code, sam, "Sam", true);
+        hub.Join(p.Code, kim, "Kim", false);
+
+        hub.Leave(p.Code, sam);
+        var ex = await Assert.ThrowsAsync<PartyException>(() => hub.WaitAsync(p.Code, sam, 0, TimeSpan.FromMilliseconds(10), CancellationToken.None));
+        Assert.Equal(403, ex.Status);
+        Assert.Throws<PartyException>(() => hub.Chat(p.Code, sam, "still here?"));
+
+        // Kim's phone sleeps past the timeout, then wakes: back in without a fuss
+        _now = _now.AddSeconds(80);
+        hub.Status(p.Code, host, 0, false);
+        hub.Sweep();
+        var back = await hub.WaitAsync(p.Code, kim, 0, TimeSpan.FromMilliseconds(10), CancellationToken.None);
+        Assert.Contains(back.Members, m => m.Name == "Kim");
+        Assert.DoesNotContain(back.Members, m => m.Name == "Sam");
+
+        // Pressing Join again is a real rejoin
+        Assert.Contains(hub.Join(p.Code, sam, "Sam", true).Members, m => m.Name == "Sam");
+    }
+
+    [Fact]
+    public async Task An_ended_party_is_only_readable_by_its_members()
+    {
+        var hub = Hub();
+        var host = Guid.NewGuid();
+        var p = hub.Create(host, "Cade", Guid.NewGuid(), 0, [Movies]);
+        hub.Chat(p.Code, host, "secret plans");
+        hub.End(p.Code, host, false);
+        Assert.True((await hub.WaitAsync(p.Code, host, 0, TimeSpan.Zero, CancellationToken.None)).Ended);
+        var ex = await Assert.ThrowsAsync<PartyException>(() => hub.WaitAsync(p.Code, Guid.NewGuid(), 0, TimeSpan.Zero, CancellationToken.None));
+        Assert.Equal(403, ex.Status);
+        Assert.Null(hub.GuestBasis(p.Code));
+    }
+
+    [Fact]
+    public void Guest_names_are_cleaned()
+    {
+        Assert.Equal("Alex", PartyGuests.CleanName("  Alex\u0007 "));
+        Assert.Equal(30, PartyGuests.CleanName(new string('x', 50)).Length);
+        Assert.Throws<PartyException>(() => PartyGuests.CleanName("   "));
+    }
+}
