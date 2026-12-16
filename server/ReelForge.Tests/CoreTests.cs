@@ -529,7 +529,9 @@ public class ScanServiceTests
 {
     private static async Task<ScanStatus> WaitDone(ScanService svc, string id)
     {
-        for (int i = 0; i < 200; i++)
+        // Generous: CI runners can be slow to schedule the background work.
+        var until = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < until)
         {
             var s = svc.Get(id)!;
             if (s.State != ScanState.Running)
@@ -548,17 +550,21 @@ public class ScanServiceTests
     {
         var svc = new ScanService(NullLogger<ScanService>.Instance);
         var gate = new TaskCompletionSource();
+        var halfway = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var st = svc.Start("duplicates", "k1", false, async (p, ct) =>
         {
             p.Begin("Reading files", 4);
             p.Step();
             p.Step();
+            halfway.SetResult();
             await gate.Task;
             p.Step(2);
             return "result";
         });
 
-        await Task.Delay(50);
+        // Wait until the scan has really got halfway. A fixed delay raced on busy CI runners,
+        // where the background work sometimes hadn't started yet and the phase still read "Starting".
+        await halfway.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var mid = svc.Get(st.Id)!;
         Assert.Equal(ScanState.Running, mid.State);
         Assert.Equal("Reading files", mid.Phase);
