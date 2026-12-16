@@ -335,7 +335,7 @@ public sealed partial class TvUpdater
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "ReelForge: updating TV {Id} failed", id);
-                Update(id, t => SetStatus(t, "Update failed: " + ex.Message, true));
+                Update(id, t => SetStatus(t, "Update failed: " + ex.ToString(), true));
             }
             finally
             {
@@ -450,7 +450,6 @@ public sealed partial class TvUpdater
         }
     }
 
-    private static readonly HttpClient InstallerHttp = new() { Timeout = TimeSpan.FromMinutes(3) };
 
     /// <summary>
     /// Sends a request to the TV's developer installer with Digest auth (user rokudev). Done by hand so the zip
@@ -461,7 +460,7 @@ public sealed partial class TvUpdater
     {
         string path = "/plugin_install";
         string url = $"http://{ip}:{InstallerPort}{path}";
-        var first = await InstallerHttp.SendAsync(new HttpRequestMessage(HttpMethod.Get, url), ct).ConfigureAwait(false);
+        var first = await SendFreshAsync(OneShot(HttpMethod.Get, url, null), ct).ConfigureAwait(false);
         if (first.StatusCode != HttpStatusCode.Unauthorized)
         {
             if (method == HttpMethod.Get)
@@ -470,7 +469,7 @@ public sealed partial class TvUpdater
             }
 
             first.Dispose();
-            return await InstallerHttp.SendAsync(new HttpRequestMessage(method, url) { Content = content }, ct).ConfigureAwait(false);
+            return await SendFreshAsync(OneShot(method, url, content), ct).ConfigureAwait(false);
         }
 
         string? challenge = first.Headers.WwwAuthenticate.FirstOrDefault(h => h.Scheme.Equals("Digest", StringComparison.OrdinalIgnoreCase))?.Parameter;
@@ -480,9 +479,30 @@ public sealed partial class TvUpdater
             throw new InvalidOperationException("the TV's installer didn't ask for a Digest password");
         }
 
-        var req = new HttpRequestMessage(method, url) { Content = content };
+        var req = OneShot(method, url, content);
         req.Headers.TryAddWithoutValidation("Authorization", DigestHeader(challenge, method.Method, path, "rokudev", password, RandomNumberGenerator.GetHexString(16, lowercase: true)));
-        return await InstallerHttp.SendAsync(req, ct).ConfigureAwait(false);
+        return await SendFreshAsync(req, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>A request that asks the TV to close the connection after replying.</summary>
+    private static HttpRequestMessage OneShot(HttpMethod method, string url, HttpContent? content)
+    {
+        var req = new HttpRequestMessage(method, url) { Content = content };
+        req.Headers.ConnectionClose = true;
+        return req;
+    }
+
+    /// <summary>
+    /// Sends each installer request on a brand-new connection, with no connection pool behind it. The Roku installer
+    /// closes its connection after every reply, and with a shared pool the upload was sometimes sent on a connection
+    /// the TV had just closed. .NET retries a GET on a new connection by itself, but never a POST, so the install
+    /// failed with "the response ended prematurely". These requests are rare, so a client per request costs nothing.
+    /// The reply is read in full before the client goes away (the default completion option).
+    /// </summary>
+    private static async Task<HttpResponseMessage> SendFreshAsync(HttpRequestMessage req, CancellationToken ct)
+    {
+        using var http = new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.Zero }) { Timeout = TimeSpan.FromMinutes(3) };
+        return await http.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
     }
 
     /// <summary>The Authorization header answering a Digest challenge (RFC 7616, MD5, qop=auth when offered).</summary>
