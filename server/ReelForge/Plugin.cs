@@ -73,6 +73,12 @@ public sealed class PluginConfiguration : BasePluginConfiguration
     /// <summary>Gets or sets how many files convert at once. Quadro cards have no NVENC session limit.</summary>
     public int MaxConcurrentJobs { get; set; } = 1;
 
+    /// <summary>Gets or sets how many hours of shows each kid may pick for the car (Car Trip / Backseat Cinema).</summary>
+    public double CarAllowanceHours { get; set; } = CarTrip.DefaultAllowanceHours;
+
+    /// <summary>Gets or sets the ratings kids may pick for the car, comma-separated. Unrated titles are never offered.</summary>
+    public string CarRatings { get; set; } = string.Join(",", CarTrip.DefaultRatings);
+
     public ConversionSettings ToSettings() => new()
     {
         Codec = TargetCodec,
@@ -106,6 +112,8 @@ public sealed class ServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddHostedService(sp => sp.GetRequiredService<LibraryScanSchedule>());
         serviceCollection.AddSingleton<DownloadService>();
         serviceCollection.AddHostedService(sp => sp.GetRequiredService<DownloadService>());
+        serviceCollection.AddSingleton<CarTripService>();
+        serviceCollection.AddHostedService(sp => sp.GetRequiredService<CarTripService>());
         serviceCollection.AddSingleton<WatchHistory>();
         serviceCollection.AddHostedService(sp => sp.GetRequiredService<WatchHistory>());
         serviceCollection.AddTransient<Microsoft.AspNetCore.Hosting.IStartupFilter, FrontDoor>();

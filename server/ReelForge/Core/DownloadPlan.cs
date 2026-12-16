@@ -159,6 +159,15 @@ public static class DownloadPlan
         {
             a.AddRange(["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-b:v", rate, "-maxrate", max, "-bufsize", buf, "-spatial-aq", "1", "-profile:v", "high"]);
         }
+        else if (videoEncoder == "hevc_nvenc")
+        {
+            // 8-bit HEVC Main: what the Raspberry Pi 5 (Backseat Cinema) decodes in hardware. hvc1 so MP4 players accept it.
+            a.AddRange(["-c:v", "hevc_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-b:v", rate, "-maxrate", max, "-bufsize", buf, "-spatial-aq", "1", "-profile:v", "main", "-tag:v", "hvc1"]);
+        }
+        else if (videoEncoder == "libx265")
+        {
+            a.AddRange(["-c:v", "libx265", "-preset", "fast", "-b:v", rate, "-maxrate", max, "-bufsize", buf, "-profile:v", "main", "-tag:v", "hvc1", "-x265-params", "log-level=error"]);
+        }
         else
         {
             a.AddRange(["-c:v", "libx264", "-preset", "veryfast", "-b:v", rate, "-maxrate", max, "-bufsize", buf, "-profile:v", "high"]);

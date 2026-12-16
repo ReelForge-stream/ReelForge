@@ -89,6 +89,28 @@ To preview the UI without a server, add `?demo` to the URL (for example `http://
 - Watched status survives, because Jellyfin keys it by TMDb/TVDb IDs.
 - By default conversions **pause while anyone is watching**, can be limited to a time window (for example 11 pm–7 am), and run at below-normal priority.
 
+### Car Trip (Backseat Cinema)
+Kids pick shows in [FamilyHub](https://github.com/thefamilyhub-online/familyhub); ReelForge makes a small copy of each, and the
+[Backseat Cinema](https://github.com/ReelForge-stream/BackseatCinema) player in the car downloads them on the home network.
+- **Kid-safe:** only titles rated **G to PG** are offered (G, PG, TV-Y, TV-Y7, TV-G, TV-PG). Unrated titles never are. Episodes use their series' rating.
+- **Allowance:** each kid gets **15 hours** of picks. A whole season goes in all at once or not at all. A title two kids both pick is stored once but counts for both.
+- **The copy:** 720p **HEVC** (8-bit Main, what the Raspberry Pi 5 decodes in hardware), stereo AAC, MP4, about 0.75 GB an hour. Made on the GPU (NVENC), or with x265 if the card can't.
+- Copies live in `<data>\reelforge\car\` and are deleted once no kid has them picked. The player checks each download against its SHA-256.
+- Both FamilyHub and the player sign in with a server **API key** (Server settings → API Keys). Make one for each.
+- Settings (`CarAllowanceHours`, `CarRatings`) are in the module's configuration.
+
+| Endpoint (`/ReelForge/Car/…`) | Used by | Does |
+|---|---|---|
+| `GET Settings` | FamilyHub | Allowance and allowed ratings |
+| `GET Catalog?search=&kind=movie\|series` | FamilyHub | Kid-safe movies and series, with posters |
+| `GET Catalog/{seriesId}/Episodes` | FamilyHub | Seasons and episodes of a series |
+| `GET Picks?kid=` | FamilyHub | Picks with status (waiting, converting, ready, in the car) and hours used |
+| `POST Picks` `{kid, itemId}` | FamilyHub | Pick a movie, episode or whole season (409 with a kid-friendly message when over the allowance) |
+| `DELETE Picks/{itemId}?kid=` | FamilyHub | Unpick |
+| `GET Manifest` | Player | Every ready copy with size, SHA-256 and download URL |
+| `GET Files/{itemId}` | Player | The copy (supports resume) |
+| `POST Devices` `{name, haveItemIds, freeBytes, totalBytes}` | Player | Reports what's in the car |
+
 ### Removed files (the safety net)
 Nothing is deleted on the spot. Removed duplicates and replaced originals move into a hidden `.reelforge-holding` folder inside the same library folder. Because it's on the same disk, this is an instant rename. Jellyfin ignores the folder.
 
