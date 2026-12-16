@@ -1,0 +1,339 @@
+using System.ComponentModel.DataAnnotations;
+using Jellyfin.Data.Enums;
+using MediaBrowser.Common.Api;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.Library;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using ReelForge.Core;
+using ReelForge.Services;
+
+namespace ReelForge.Api;
+
+public sealed record CarSettingsDto(double AllowanceHours, IReadOnlyList<string> Ratings);
+
+public sealed record CarCatalogEntryDto(Guid Id, string Name, string Kind, int? Year, string Rating, double? RuntimeMinutes, string? Overview, string PosterUrl);
+
+public sealed record CarCatalogDto(IReadOnlyList<CarCatalogEntryDto> Items, int Total);
+
+public sealed record CarEpisodeDto(Guid Id, string Name, int? Episode, double RuntimeMinutes);
+
+public sealed record CarSeasonDto(Guid? Id, int? Season, string Name, double RuntimeMinutes, IReadOnlyList<CarEpisodeDto> Episodes);
+
+public sealed record CarSeriesDto(Guid Id, string Name, string Rating, string PosterUrl, IReadOnlyList<CarSeasonDto> Seasons);
+
+public sealed record CarItemDto(
+    Guid ItemId,
+    string Title,
+    string Kind,
+    Guid? SeriesId,
+    string? SeriesName,
+    int? Season,
+    int? Episode,
+    double DurationSeconds,
+    IReadOnlyList<string> Kids,
+    CarFileState State,
+    double Progress,
+    int? EtaSeconds,
+    long SizeBytes,
+    string? Error,
+    bool OnPlayer,
+    string PosterUrl);
+
+public sealed record CarKidDto(string Kid, double UsedHours, double AllowanceHours, int Titles);
+
+public sealed record CarDeviceDto(string Name, DateTime LastSeenUtc, int Titles, long FreeBytes, long TotalBytes, string? Version);
+
+public sealed record CarListDto(double AllowanceHours, IReadOnlyList<CarKidDto> Kids, IReadOnlyList<CarItemDto> Items, IReadOnlyList<CarDeviceDto> Devices);
+
+public sealed record CarPickRequest([Required] string Kid, [Required] Guid ItemId);
+
+public sealed record CarManifestItemDto(
+    Guid ItemId,
+    string Title,
+    string Kind,
+    Guid? SeriesId,
+    string? SeriesName,
+    int? Season,
+    int? Episode,
+    double DurationSeconds,
+    long SizeBytes,
+    string Sha256,
+    string FileUrl,
+    string PosterUrl,
+    IReadOnlyList<string> Kids);
+
+public sealed record CarManifestDto(DateTime GeneratedUtc, IReadOnlyList<CarManifestItemDto> Items, int Pending);
+
+public sealed record CarDeviceReport([Required] string Name, IReadOnlyList<Guid>? HaveItemIds, long FreeBytes, long TotalBytes, string? Version);
+
+/// <summary>
+/// Car Trip API, used by FamilyHub (kids pick shows) and the Backseat Cinema player (downloads them).
+/// Both sign in with a server API key (Dashboard → API Keys), so everything here needs admin rights.
+/// </summary>
+[ApiController]
+[Route("ReelForge/Car")]
+[Authorize(Policy = Policies.RequiresElevation)]
+public sealed class CarController : ControllerBase
+{
+    private readonly CarTripService _car;
+    private readonly LibraryReader _reader;
+    private readonly ILibraryManager _library;
+
+    public CarController(CarTripService car, LibraryReader reader, ILibraryManager library)
+    {
+        _car = car;
+        _reader = reader;
+        _library = library;
+    }
+
+    [HttpGet("Settings")]
+    public CarSettingsDto Settings() => new(CarTripService.AllowanceHours, CarTripService.Ratings.Order().ToList());
+
+    /// <summary>Movies and series kids are allowed to pick (G to PG by default), with posters.</summary>
+    [HttpGet("Catalog")]
+    public CarCatalogDto Catalog([FromQuery] string? search, [FromQuery] string? kind, [FromQuery] int start = 0, [FromQuery] int limit = 60)
+    {
+        var types = kind?.ToLowerInvariant() switch
+        {
+            "movie" => new[] { BaseItemKind.Movie },
+            "series" => new[] { BaseItemKind.Series },
+            _ => new[] { BaseItemKind.Movie, BaseItemKind.Series },
+        };
+        var query = new InternalItemsQuery { IncludeItemTypes = types, IsVirtualItem = false, Recursive = true };
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            query.SearchTerm = search.Trim();
+        }
+
+        var allowed = CarTripService.Ratings;
+        var all = _library.GetItemList(query)
+            .Where(i => CarTrip.IsAllowed(i.OfficialRating, allowed))
+            .OrderBy(i => i.SortName ?? i.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var page = all.Skip(Math.Max(0, start)).Take(Math.Clamp(limit, 1, 200)).Select(i => new CarCatalogEntryDto(
+            i.Id,
+            i.Name,
+            i is Series ? "series" : "movie",
+            i.ProductionYear,
+            CarTrip.NormalizeRating(i.OfficialRating) ?? string.Empty,
+            i is Movie && i.RunTimeTicks is { } t ? Math.Round(TimeSpan.FromTicks(t).TotalMinutes) : null,
+            Short(i.Overview),
+            Poster(i.Id))).ToList();
+        return new CarCatalogDto(page, all.Count);
+    }
+
+    /// <summary>A series' seasons and episodes, for picking a whole season or single episodes.</summary>
+    [HttpGet("Catalog/{seriesId}/Episodes")]
+    public ActionResult<CarSeriesDto> Episodes([FromRoute] Guid seriesId)
+    {
+        if (_library.GetItemById(seriesId) is not Series series || !CarTrip.IsAllowed(series.OfficialRating, CarTripService.Ratings))
+        {
+            return NotFound();
+        }
+
+        var seasons = EpisodesOf(series.Id)
+            .GroupBy(e => e.ParentIndexNumber)
+            .OrderBy(g => g.Key ?? int.MaxValue)
+            .Select(g =>
+            {
+                var eps = g.OrderBy(e => e.IndexNumber ?? int.MaxValue)
+                    .Select(e => new CarEpisodeDto(e.Id, e.Name, e.IndexNumber, Minutes(e.RunTimeTicks)))
+                    .ToList();
+                var first = g.First();
+                string name = g.Key is { } n ? (n == 0 ? "Specials" : $"Season {n}") : "Episodes";
+                return new CarSeasonDto(first.SeasonId == Guid.Empty ? null : first.SeasonId, g.Key, name, Math.Round(eps.Sum(e => e.RuntimeMinutes)), eps);
+            })
+            .ToList();
+        return new CarSeriesDto(series.Id, series.Name, CarTrip.NormalizeRating(series.OfficialRating) ?? string.Empty, Poster(series.Id), seasons);
+    }
+
+    /// <summary>Everyone's picks with their status, or one kid's when <paramref name="kid"/> is given.</summary>
+    [HttpGet("Picks")]
+    public ActionResult<CarListDto> Picks([FromQuery] string? kid)
+    {
+        if (kid is not null && !CarTrip.IsValidKid(kid))
+        {
+            return BadRequest("Kid ids use letters, numbers, dots, dashes and underscores (up to 64).");
+        }
+
+        var items = _car.Items();
+        var devices = _car.Devices();
+        var onPlayer = devices.SelectMany(d => d.HaveItemIds).ToHashSet();
+        var kids = (kid is null ? items.SelectMany(i => i.Kids) : [kid])
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Order(StringComparer.OrdinalIgnoreCase)
+            .Select(k => new CarKidDto(
+                k,
+                Math.Round(TimeSpan.FromTicks(items.Where(i => i.PickedBy(k)).Sum(i => i.DurationTicks)).TotalHours, 2),
+                CarTripService.AllowanceHours,
+                items.Count(i => i.PickedBy(k))))
+            .ToList();
+        var shown = items.Where(i => kid is null || i.PickedBy(kid))
+            .OrderBy(i => i.SeriesName ?? i.Title, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(i => i.SeasonNumber).ThenBy(i => i.EpisodeNumber)
+            .Select(i => ToDto(i, onPlayer.Contains(i.ItemId)))
+            .ToList();
+        var deviceDtos = devices.Select(d => new CarDeviceDto(d.Name, d.LastSeenUtc, d.HaveItemIds.Count, d.FreeBytes, d.TotalBytes, d.Version)).ToList();
+        return new CarListDto(CarTripService.AllowanceHours, kids, shown, deviceDtos);
+    }
+
+    /// <summary>Adds a movie, an episode or a whole season to a kid's picks. All or nothing against their allowance.</summary>
+    [HttpPost("Picks")]
+    public ActionResult<IReadOnlyList<CarItemDto>> Pick([FromBody] CarPickRequest req)
+    {
+        if (!CarTrip.IsValidKid(req.Kid))
+        {
+            return BadRequest("Kid ids use letters, numbers, dots, dashes and underscores (up to 64).");
+        }
+
+        var item = _library.GetItemById(req.ItemId);
+        if (item is null)
+        {
+            return NotFound();
+        }
+
+        var allowed = CarTripService.Ratings;
+        IReadOnlyList<BaseItem> titles;
+        switch (item)
+        {
+            case Movie m:
+                if (!CarTrip.IsAllowed(m.OfficialRating, allowed))
+                {
+                    return StatusCode(403, "That one isn't on the kids' list.");
+                }
+
+                titles = [m];
+                break;
+            case Episode e:
+                if (!CarTrip.IsAllowed(e.Series?.OfficialRating ?? e.OfficialRating, allowed))
+                {
+                    return StatusCode(403, "That one isn't on the kids' list.");
+                }
+
+                titles = [e];
+                break;
+            case Season s:
+                if (!CarTrip.IsAllowed(s.Series?.OfficialRating, allowed))
+                {
+                    return StatusCode(403, "That one isn't on the kids' list.");
+                }
+
+                titles = EpisodesOf(s.SeriesId).Where(ep => ep.SeasonId == s.Id).OrderBy(ep => ep.IndexNumber ?? int.MaxValue).ToList<BaseItem>();
+                break;
+            case Series:
+                return BadRequest("Pick a season or some episodes, not the whole show.");
+            default:
+                return BadRequest("Only movies, episodes and seasons can go in the car.");
+        }
+
+        var files = titles.Select(t => _reader.ReadVersions(t.Id).FirstOrDefault()).OfType<MediaFile>().ToList();
+        if (files.Count == 0)
+        {
+            return NotFound("There's no video file for that yet.");
+        }
+
+        try
+        {
+            var devices = _car.Devices().SelectMany(d => d.HaveItemIds).ToHashSet();
+            return _car.Add(req.Kid, files).Select(i => ToDto(i, devices.Contains(i.ItemId))).ToList();
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(ex.Message);
+        }
+    }
+
+    [HttpDelete("Picks/{itemId}")]
+    public ActionResult Unpick([FromRoute] Guid itemId, [FromQuery, Required] string kid) =>
+        CarTrip.IsValidKid(kid) && _car.Remove(kid, itemId) ? NoContent() : NotFound();
+
+    /// <summary>For the player: every car copy that's ready, with its size and SHA-256 so downloads can be checked.</summary>
+    [HttpGet("Manifest")]
+    public CarManifestDto Manifest()
+    {
+        var items = _car.Items();
+        var ready = items.Where(i => i.State == CarFileState.Ready && i.Sha256 is not null && _car.ReadyFile(i.ItemId) is not null)
+            .Select(i => new CarManifestItemDto(
+                i.ItemId,
+                i.Title,
+                Kind(i),
+                i.SeriesId,
+                i.SeriesName,
+                i.SeasonNumber,
+                i.EpisodeNumber,
+                TimeSpan.FromTicks(i.DurationTicks).TotalSeconds,
+                i.SizeBytes,
+                i.Sha256!,
+                $"/ReelForge/Car/Files/{i.ItemId:N}",
+                Poster(i.SeriesId ?? i.ItemId),
+                i.Kids))
+            .ToList();
+        return new CarManifestDto(DateTime.UtcNow, ready, items.Count - ready.Count);
+    }
+
+    /// <summary>A finished car copy. Supports range requests, so an interrupted download resumes.</summary>
+    [HttpGet("Files/{itemId}")]
+    public ActionResult File([FromRoute] Guid itemId) =>
+        _car.ReadyFile(itemId) is { } path
+            ? PhysicalFile(path, "video/mp4", itemId.ToString("N") + ".mp4", enableRangeProcessing: true)
+            : NotFound();
+
+    /// <summary>The player says what it has, so FamilyHub can show "in the car" next to each pick.</summary>
+    [HttpPost("Devices")]
+    public ActionResult Report([FromBody] CarDeviceReport report)
+    {
+        if (!CarTrip.IsValidKid(report.Name))
+        {
+            return BadRequest("Device names use letters, numbers, dots, dashes and underscores (up to 64).");
+        }
+
+        _car.ReportDevice(new CarDevice
+        {
+            Name = report.Name,
+            HaveItemIds = report.HaveItemIds?.Distinct().Take(5000).ToList() ?? [],
+            FreeBytes = Math.Max(0, report.FreeBytes),
+            TotalBytes = Math.Max(0, report.TotalBytes),
+            Version = report.Version is { Length: <= 40 } v ? v : null,
+        });
+        return NoContent();
+    }
+
+    private List<Episode> EpisodesOf(Guid seriesId) =>
+        _library.GetItemList(new InternalItemsQuery
+        {
+            AncestorIds = [seriesId],
+            IncludeItemTypes = [BaseItemKind.Episode],
+            IsVirtualItem = false,
+            Recursive = true,
+        }).OfType<Episode>().ToList();
+
+    private static CarItemDto ToDto(CarItem i, bool onPlayer) => new(
+        i.ItemId,
+        i.Title,
+        Kind(i),
+        i.SeriesId,
+        i.SeriesName,
+        i.SeasonNumber,
+        i.EpisodeNumber,
+        TimeSpan.FromTicks(i.DurationTicks).TotalSeconds,
+        i.Kids,
+        i.State,
+        Math.Round(i.Progress, 3),
+        i.EtaSeconds,
+        i.State == CarFileState.Ready ? i.SizeBytes : i.EstimatedBytes,
+        i.Error,
+        onPlayer,
+        Poster(i.SeriesId ?? i.ItemId));
+
+    private static string Kind(CarItem i) => i.Kind == MediaKind.Episode ? "episode" : "movie";
+
+    private static string Poster(Guid id) => $"/Items/{id:N}/Images/Primary?maxHeight=480";
+
+    private static double Minutes(long? ticks) => ticks is { } t ? Math.Round(TimeSpan.FromTicks(t).TotalMinutes, 1) : 0;
+
+    private static string? Short(string? text) =>
+        string.IsNullOrWhiteSpace(text) ? null : text.Length <= 240 ? text : text[..237].TrimEnd() + "…";
+}

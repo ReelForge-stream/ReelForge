@@ -1,0 +1,511 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using MediaBrowser.Common.Configuration;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using ReelForge.Core;
+
+namespace ReelForge.Services;
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum CarFileState
+{
+    Waiting,
+    Converting,
+    Ready,
+    Failed,
+}
+
+/// <summary>One title picked for the car, by one or more kids. One car copy is kept however many kids picked it.</summary>
+public sealed class CarItem
+{
+    public Guid ItemId { get; set; }
+
+    public string MediaSourceId { get; set; } = string.Empty;
+
+    public string Title { get; set; } = string.Empty;
+
+    public MediaKind Kind { get; set; }
+
+    public Guid? SeriesId { get; set; }
+
+    public string? SeriesName { get; set; }
+
+    public int? SeasonNumber { get; set; }
+
+    public int? EpisodeNumber { get; set; }
+
+    public long DurationTicks { get; set; }
+
+    public List<string> Kids { get; set; } = [];
+
+    public DateTime AddedUtc { get; set; } = DateTime.UtcNow;
+
+    public CarFileState State { get; set; }
+
+    public double Progress { get; set; }
+
+    public int? EtaSeconds { get; set; }
+
+    public long EstimatedBytes { get; set; }
+
+    public long SizeBytes { get; set; }
+
+    public string? Sha256 { get; set; }
+
+    public string? Error { get; set; }
+
+    public DateTime? ReadyUtc { get; set; }
+
+    public bool PickedBy(string kid) => Kids.Contains(kid, StringComparer.OrdinalIgnoreCase);
+
+    public CarItem Copy()
+    {
+        var c = (CarItem)MemberwiseClone();
+        c.Kids = [.. Kids];
+        return c;
+    }
+}
+
+/// <summary>What a Backseat Cinema player last reported: which car copies it has and how full it is.</summary>
+public sealed class CarDevice
+{
+    public string Name { get; set; } = string.Empty;
+
+    public DateTime LastSeenUtc { get; set; }
+
+    public List<Guid> HaveItemIds { get; set; } = [];
+
+    public long FreeBytes { get; set; }
+
+    public long TotalBytes { get; set; }
+
+    public string? Version { get; set; }
+}
+
+internal sealed class CarTripState
+{
+    public List<CarItem> Items { get; set; } = [];
+
+    public Dictionary<string, CarDevice> Devices { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+/// <summary>
+/// Car Trip: kids pick shows in FamilyHub, this service makes a 720p HEVC copy of each (on the GPU when it can),
+/// and the Backseat Cinema player in the car downloads the copies when it's on the home network.
+/// Copies live under the server's data folder and survive restarts; a copy is deleted once no kid has it picked.
+/// </summary>
+public sealed class CarTripService : BackgroundService
+{
+    private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
+
+    private readonly object _gate = new();
+    private readonly SemaphoreSlim _wake = new(0);
+    private readonly LibraryReader _reader;
+    private readonly EncoderProbe _probe;
+    private readonly ILogger<CarTripService> _logger;
+    private readonly string _dir;
+    private readonly string _stateFile;
+    private CarTripState _state;
+    private CancellationTokenSource? _current;
+    private Guid? _currentItem;
+
+    public CarTripService(LibraryReader reader, EncoderProbe probe, IApplicationPaths paths, ILogger<CarTripService> logger)
+        : this(reader, probe, Path.Combine(paths.DataPath, "reelforge", "car"), logger)
+    {
+    }
+
+    internal CarTripService(LibraryReader reader, EncoderProbe probe, string dir, ILogger<CarTripService> logger)
+    {
+        _reader = reader;
+        _probe = probe;
+        _logger = logger;
+        _dir = dir;
+        _stateFile = Path.Combine(dir, "car-trip.json");
+        Directory.CreateDirectory(_dir);
+        _state = Load();
+    }
+
+    public static double AllowanceHours =>
+        Plugin.Instance?.Configuration.CarAllowanceHours is > 0 and var h ? h : CarTrip.DefaultAllowanceHours;
+
+    public static IReadOnlySet<string> Ratings => CarTrip.ParseRatings(Plugin.Instance?.Configuration.CarRatings);
+
+    public IReadOnlyList<CarItem> Items()
+    {
+        lock (_gate)
+        {
+            return _state.Items.Select(i => i.Copy()).ToList();
+        }
+    }
+
+    public IReadOnlyList<CarDevice> Devices()
+    {
+        lock (_gate)
+        {
+            return _state.Devices.Values.ToList();
+        }
+    }
+
+    public TimeSpan UsedBy(string kid)
+    {
+        lock (_gate)
+        {
+            return TimeSpan.FromTicks(_state.Items.Where(i => i.PickedBy(kid)).Sum(i => i.DurationTicks));
+        }
+    }
+
+    /// <summary>
+    /// Adds titles to a kid's picks, all or nothing. Titles the kid already picked don't count twice;
+    /// titles another kid picked are shared (one copy) but still count toward this kid's hours.
+    /// Throws <see cref="InvalidOperationException"/> with a kid-readable message when it won't fit.
+    /// </summary>
+    public IReadOnlyList<CarItem> Add(string kid, IReadOnlyList<MediaFile> files)
+    {
+        lock (_gate)
+        {
+            var fresh = files
+                .Where(f => !_state.Items.Any(i => i.ItemId == f.ItemId && i.PickedBy(kid)))
+                .GroupBy(f => f.ItemId).Select(g => g.First())
+                .ToList();
+            var adding = TimeSpan.FromTicks(fresh.Sum(f => f.DurationTicks));
+            var used = TimeSpan.FromTicks(_state.Items.Where(i => i.PickedBy(kid)).Sum(i => i.DurationTicks));
+            if (CarTrip.CheckAllowance(used, adding, AllowanceHours) is { } message)
+            {
+                throw new InvalidOperationException(message);
+            }
+
+            var touched = new List<CarItem>();
+            foreach (var f in fresh)
+            {
+                var item = _state.Items.FirstOrDefault(i => i.ItemId == f.ItemId);
+                if (item is null)
+                {
+                    item = new CarItem
+                    {
+                        ItemId = f.ItemId,
+                        MediaSourceId = f.MediaSourceId,
+                        Title = f.Title,
+                        Kind = f.Kind,
+                        SeriesId = f.SeriesId,
+                        SeriesName = f.SeriesName,
+                        SeasonNumber = f.SeasonNumber,
+                        EpisodeNumber = f.EpisodeNumber,
+                        DurationTicks = f.DurationTicks,
+                        EstimatedBytes = CarTrip.Option(f).EstimatedBytes,
+                        State = CarFileState.Waiting,
+                    };
+                    _state.Items.Add(item);
+                }
+                else if (item.State == CarFileState.Failed)
+                {
+                    item.State = CarFileState.Waiting; // a new pick is a reason to try again
+                    item.Error = null;
+                }
+
+                item.Kids.Add(kid);
+                touched.Add(item.Copy());
+            }
+
+            Save();
+            _wake.Release();
+            return touched;
+        }
+    }
+
+    /// <summary>Takes a title off a kid's list. When no kid has it any more, its car copy is deleted.</summary>
+    public bool Remove(string kid, Guid itemId)
+    {
+        string? delete = null;
+        lock (_gate)
+        {
+            var item = _state.Items.FirstOrDefault(i => i.ItemId == itemId && i.PickedBy(kid));
+            if (item is null)
+            {
+                return false;
+            }
+
+            item.Kids.RemoveAll(k => k.Equals(kid, StringComparison.OrdinalIgnoreCase));
+            if (item.Kids.Count == 0)
+            {
+                _state.Items.Remove(item);
+                if (_currentItem == itemId)
+                {
+                    _current?.Cancel();
+                }
+
+                delete = FinalPath(itemId);
+            }
+
+            Save();
+        }
+
+        TryDelete(delete);
+        return true;
+    }
+
+    /// <summary>The finished car copy, or null if it isn't ready.</summary>
+    public string? ReadyFile(Guid itemId)
+    {
+        lock (_gate)
+        {
+            var item = _state.Items.FirstOrDefault(i => i.ItemId == itemId);
+            string path = FinalPath(itemId);
+            return item?.State == CarFileState.Ready && File.Exists(path) ? path : null;
+        }
+    }
+
+    public void ReportDevice(CarDevice device)
+    {
+        lock (_gate)
+        {
+            device.LastSeenUtc = DateTime.UtcNow;
+            _state.Devices[device.Name] = device;
+            Save();
+        }
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        lock (_gate)
+        {
+            // Whatever was mid-conversion when the server stopped starts over; copies that went missing are made again.
+            foreach (var i in _state.Items)
+            {
+                if (i.State == CarFileState.Converting || (i.State == CarFileState.Ready && !File.Exists(FinalPath(i.ItemId))))
+                {
+                    i.State = CarFileState.Waiting;
+                    i.Progress = 0;
+                }
+            }
+
+            Save();
+        }
+
+        CleanStrays();
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            CarItem? next;
+            lock (_gate)
+            {
+                next = _state.Items.Where(i => i.State == CarFileState.Waiting).OrderBy(i => i.AddedUtc).FirstOrDefault();
+                if (next is not null)
+                {
+                    next.State = CarFileState.Converting;
+                    next.Progress = 0;
+                    _currentItem = next.ItemId;
+                    _current = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                }
+            }
+
+            if (next is null)
+            {
+                try
+                {
+                    await _wake.WaitAsync(TimeSpan.FromMinutes(1), stoppingToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                continue;
+            }
+
+            await ConvertAsync(next, _current!.Token).ConfigureAwait(false);
+            lock (_gate)
+            {
+                _current.Dispose();
+                _current = null;
+                _currentItem = null;
+            }
+        }
+    }
+
+    private async Task ConvertAsync(CarItem item, CancellationToken ct)
+    {
+        string part = Path.Combine(_dir, item.ItemId.ToString("N") + ".part.mp4");
+        try
+        {
+            var file = _reader.ReadOne(item.ItemId, item.MediaSourceId) ?? _reader.ReadVersions(item.ItemId).FirstOrDefault()
+                ?? throw new InvalidOperationException("This title's video file is gone from the library.");
+            var report = await _probe.GetAsync(ct: ct).ConfigureAwait(false);
+            bool gpu = report.Working.Contains("hevc_nvenc");
+            bool cpu = report.Working.Contains("libx265");
+            if (!gpu && !cpu)
+            {
+                throw new InvalidOperationException("This server's ffmpeg can't make HEVC video.");
+            }
+
+            var option = CarTrip.Option(file);
+            int audio = CarTrip.PickAudio(file);
+            _logger.LogInformation("ReelForge: making the car copy of {Title} with {Encoder}", item.Title, gpu ? "NVENC" : "x265");
+            try
+            {
+                await RunAsync(DownloadPlan.Build(file, option, audio, gpu ? "hevc_nvenc" : "libx265", gpu, report.CanToneMap, part), file, item, ct).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException) when (gpu && cpu && !ct.IsCancellationRequested)
+            {
+                _logger.LogInformation("ReelForge: GPU couldn't make the car copy of {Title}; retrying on the CPU", item.Title);
+                SetProgress(item, 0, null);
+                await RunAsync(DownloadPlan.Build(file, option, audio, "libx265", false, report.CanToneMap, part), file, item, ct).ConfigureAwait(false);
+            }
+
+            string hash = await Sha256Async(part, ct).ConfigureAwait(false);
+            long size = new FileInfo(part).Length;
+            lock (_gate)
+            {
+                var live = _state.Items.FirstOrDefault(i => i.ItemId == item.ItemId);
+                if (live is null)
+                {
+                    TryDelete(part); // unpicked while converting
+                    return;
+                }
+
+                File.Move(part, FinalPath(item.ItemId), overwrite: true);
+                live.State = CarFileState.Ready;
+                live.Progress = 1;
+                live.EtaSeconds = null;
+                live.SizeBytes = size;
+                live.Sha256 = hash;
+                live.ReadyUtc = DateTime.UtcNow;
+                live.Error = null;
+                Save();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            TryDelete(part);
+            lock (_gate)
+            {
+                // Cancelled because it was unpicked (gone from the list) or because the server is stopping (starts again next time).
+                if (_state.Items.FirstOrDefault(i => i.ItemId == item.ItemId) is { } live)
+                {
+                    live.State = CarFileState.Waiting;
+                    live.Progress = 0;
+                    Save();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "ReelForge: car copy failed for {Title}", item.Title);
+            TryDelete(part);
+            lock (_gate)
+            {
+                if (_state.Items.FirstOrDefault(i => i.ItemId == item.ItemId) is { } live)
+                {
+                    live.State = CarFileState.Failed;
+                    live.Error = ex is InvalidOperationException ? ex.Message : "The conversion failed.";
+                    live.EtaSeconds = null;
+                    Save();
+                }
+            }
+        }
+    }
+
+    private Task RunAsync(IReadOnlyList<string> args, MediaFile file, CarItem item, CancellationToken ct) =>
+        FfmpegRunner.RunAsync(_probe.FfmpegPath, args, file.DurationTicks, (fraction, speed) =>
+        {
+            int? eta = speed is { } sp && sp > 0 ? (int)((1 - fraction) * (file.DurationTicks / 1e7) / sp) : null;
+            SetProgress(item, fraction, eta);
+        }, ct);
+
+    private void SetProgress(CarItem item, double fraction, int? eta)
+    {
+        lock (_gate)
+        {
+            if (_state.Items.FirstOrDefault(i => i.ItemId == item.ItemId) is { } live)
+            {
+                live.Progress = fraction;
+                live.EtaSeconds = eta;
+            }
+        }
+    }
+
+    internal string FinalPath(Guid itemId) => Path.Combine(_dir, itemId.ToString("N") + ".mp4");
+
+    private static async Task<string> Sha256Async(string path, CancellationToken ct)
+    {
+        await using var s = File.OpenRead(path);
+        var hash = await SHA256.HashDataAsync(s, ct).ConfigureAwait(false);
+        return Convert.ToHexStringLower(hash);
+    }
+
+    /// <summary>Removes half-made copies and copies nobody has picked any more.</summary>
+    private void CleanStrays()
+    {
+        try
+        {
+            HashSet<string> keep;
+            lock (_gate)
+            {
+                keep = _state.Items.Select(i => Path.GetFileName(FinalPath(i.ItemId))).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            }
+
+            foreach (var f in Directory.EnumerateFiles(_dir, "*.mp4"))
+            {
+                if (!keep.Contains(Path.GetFileName(f)))
+                {
+                    TryDelete(f);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "ReelForge: couldn't tidy the car folder");
+        }
+    }
+
+    private CarTripState Load()
+    {
+        try
+        {
+            if (File.Exists(_stateFile))
+            {
+                var s = JsonSerializer.Deserialize<CarTripState>(File.ReadAllText(_stateFile), Json);
+                if (s is not null)
+                {
+                    s.Devices = new Dictionary<string, CarDevice>(s.Devices, StringComparer.OrdinalIgnoreCase);
+                    return s;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "ReelForge: couldn't read the Car Trip list; starting empty");
+        }
+
+        return new CarTripState();
+    }
+
+    /// <summary>Call with <see cref="_gate"/> held. Writes to a temp file first so a crash can't leave half a list.</summary>
+    private void Save()
+    {
+        try
+        {
+            string tmp = _stateFile + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(_state, Json));
+            File.Move(tmp, _stateFile, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "ReelForge: couldn't save the Car Trip list");
+        }
+    }
+
+    private static void TryDelete(string? path)
+    {
+        try
+        {
+            if (path is not null && File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception)
+        {
+        }
+    }
+}
