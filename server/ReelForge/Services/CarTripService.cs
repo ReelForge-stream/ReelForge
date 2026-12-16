@@ -101,15 +101,16 @@ public sealed class CarTripService : BackgroundService
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
 
     private readonly object _gate = new();
-    private readonly SemaphoreSlim _wake = new(0);
     private readonly LibraryReader _reader;
     private readonly EncoderProbe _probe;
     private readonly ILogger<CarTripService> _logger;
     private readonly string _dir;
     private readonly string _stateFile;
+    private readonly Dictionary<Guid, CancellationTokenSource> _running = new();
+    private readonly Func<CarItem, CancellationToken, Task> _convert;
+    private readonly Func<CancellationToken, Task<int>> _slots;
     private CarTripState _state;
-    private CancellationTokenSource? _current;
-    private Guid? _currentItem;
+    private TaskCompletionSource _pulse = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public CarTripService(LibraryReader reader, EncoderProbe probe, IApplicationPaths paths, ILogger<CarTripService> logger)
         : this(reader, probe, Path.Combine(paths.DataPath, "reelforge", "car"), logger)
@@ -117,6 +118,12 @@ public sealed class CarTripService : BackgroundService
     }
 
     internal CarTripService(LibraryReader reader, EncoderProbe probe, string dir, ILogger<CarTripService> logger)
+        : this(reader, probe, dir, logger, null, null)
+    {
+    }
+
+    /// <summary>Tests swap in their own conversion and slot count; the server uses ffmpeg and the GPU.</summary>
+    internal CarTripService(LibraryReader reader, EncoderProbe probe, string dir, ILogger<CarTripService> logger, Func<CarItem, CancellationToken, Task>? convert, Func<CancellationToken, Task<int>>? slots)
     {
         _reader = reader;
         _probe = probe;
@@ -125,7 +132,34 @@ public sealed class CarTripService : BackgroundService
         _stateFile = Path.Combine(dir, "car-trip.json");
         Directory.CreateDirectory(_dir);
         _state = Load();
+        _convert = convert ?? ConvertAsync;
+        _slots = slots ?? SlotsAsync;
     }
+
+    /// <summary>How many car copies the GPU makes at once. Quadro cards have no NVENC session limit; 1 when it's x265 on the CPU.</summary>
+    public static int GpuJobs => Math.Clamp(Plugin.Instance?.Configuration.CarConcurrentJobs ?? CarTrip.DefaultConcurrentJobs, 1, 6);
+
+    private async Task<int> SlotsAsync(CancellationToken ct)
+    {
+        try
+        {
+            return (await _probe.GetAsync(ct: ct).ConfigureAwait(false)).Working.Contains("hevc_nvenc") ? GpuJobs : 1;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return 1;
+        }
+    }
+
+    /// <summary>Wakes the worker: something was picked, or a conversion finished.</summary>
+    private void Wake() => Interlocked.Exchange(ref _pulse, new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
+
+    /// <summary>
+    /// Which waiting title to convert next: the order kids picked them in, and a season's episodes in order,
+    /// so the first ones a kid wants are ready (and in the car) first.
+    /// </summary>
+    internal static CarItem? NextWaiting(IEnumerable<CarItem> items) =>
+        items.Where(i => i.State == CarFileState.Waiting).OrderBy(i => i, PickOrder.Instance).FirstOrDefault();
 
     public static double AllowanceHours =>
         Plugin.Instance?.Configuration.CarAllowanceHours is > 0 and var h ? h : CarTrip.DefaultAllowanceHours;
@@ -209,7 +243,7 @@ public sealed class CarTripService : BackgroundService
             }
 
             Save();
-            _wake.Release();
+            Wake();
             return touched;
         }
     }
@@ -230,9 +264,9 @@ public sealed class CarTripService : BackgroundService
             if (item.Kids.Count == 0)
             {
                 _state.Items.Remove(item);
-                if (_currentItem == itemId)
+                if (_running.TryGetValue(itemId, out var running))
                 {
-                    _current?.Cancel();
+                    running.Cancel();
                 }
 
                 delete = FinalPath(itemId);
@@ -284,42 +318,76 @@ public sealed class CarTripService : BackgroundService
         }
 
         CleanStrays();
+        var tasks = new List<Task>();
         while (!stoppingToken.IsCancellationRequested)
         {
-            CarItem? next;
+            int slots;
+            try
+            {
+                slots = await _slots(stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+
+            CarItem? next = null;
+            CancellationTokenSource? cts = null;
+            Task pulse;
             lock (_gate)
             {
-                next = _state.Items.Where(i => i.State == CarFileState.Waiting).OrderBy(i => i.AddedUtc).FirstOrDefault();
-                if (next is not null)
+                // Taken before looking for work, so a pick made after this look still wakes the wait below.
+                pulse = _pulse.Task;
+                if (_running.Count < slots && NextWaiting(_state.Items) is { } item)
                 {
+                    next = item;
                     next.State = CarFileState.Converting;
                     next.Progress = 0;
-                    _currentItem = next.ItemId;
-                    _current = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                    cts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                    _running[next.ItemId] = cts;
                 }
             }
 
-            if (next is null)
+            if (next is not null)
             {
-                try
-                {
-                    await _wake.WaitAsync(TimeSpan.FromMinutes(1), stoppingToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
-                }
-
-                continue;
+                tasks.Add(RunOneAsync(next, cts!));
+                continue; // fill the other free slots straight away
             }
 
-            await ConvertAsync(next, _current!.Token).ConfigureAwait(false);
+            tasks.RemoveAll(t => t.IsCompleted);
+            try
+            {
+                await Task.WhenAny([.. tasks, pulse, Task.Delay(TimeSpan.FromMinutes(1), stoppingToken)]).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+
+        // Stopping: running conversions see the cancellation; let them tidy up (their items go back to Waiting).
+        await Task.WhenAll(tasks).ConfigureAwait(false);
+    }
+
+    private async Task RunOneAsync(CarItem item, CancellationTokenSource cts)
+    {
+        try
+        {
+            await _convert(item, cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "ReelForge: car copy of {Title} stopped unexpectedly", item.Title);
+        }
+        finally
+        {
             lock (_gate)
             {
-                _current.Dispose();
-                _current = null;
-                _currentItem = null;
+                _running.Remove(item.ItemId);
             }
+
+            cts.Dispose();
+            Wake();
         }
     }
 
@@ -507,5 +575,33 @@ public sealed class CarTripService : BackgroundService
         catch (Exception)
         {
         }
+    }
+}
+
+/// <summary>The order kids picked things in; a whole season (picked at once) in season and episode order.</summary>
+internal sealed class PickOrder : IComparer<CarItem>
+{
+    public static readonly PickOrder Instance = new();
+
+    public int Compare(CarItem? x, CarItem? y)
+    {
+        if (ReferenceEquals(x, y))
+        {
+            return 0;
+        }
+
+        if (x is null || y is null)
+        {
+            return x is null ? -1 : 1;
+        }
+
+        int c = x.AddedUtc.CompareTo(y.AddedUtc);
+        if (c != 0)
+        {
+            return c;
+        }
+
+        c = Nullable.Compare(x.SeasonNumber, y.SeasonNumber);
+        return c != 0 ? c : Nullable.Compare(x.EpisodeNumber, y.EpisodeNumber);
     }
 }

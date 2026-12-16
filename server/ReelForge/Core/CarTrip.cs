@@ -16,6 +16,9 @@ public static partial class CarTrip
 
     public const double DefaultAllowanceHours = 15;
 
+    /// <summary>Car copies made at once on an NVENC GPU, so a whole season is ready sooner.</summary>
+    public const int DefaultConcurrentJobs = 3;
+
     /// <summary>G to PG, in both the movie and the US TV rating systems.</summary>
     public static readonly IReadOnlyList<string> DefaultRatings = ["G", "PG", "TV-Y", "TV-Y7", "TV-Y7-FV", "TV-G", "TV-PG"];
 

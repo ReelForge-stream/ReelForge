@@ -250,12 +250,14 @@ public sealed class CarController : ControllerBase
     public ActionResult Unpick([FromRoute] Guid itemId, [FromQuery, Required] string kid) =>
         CarTrip.IsValidKid(kid) && _car.Remove(kid, itemId) ? NoContent() : NotFound();
 
-    /// <summary>For the player: every car copy that's ready, with its size and SHA-256 so downloads can be checked.</summary>
+    /// <summary>For the player: every car copy that's ready, in pick order, with its size and SHA-256 so downloads can be checked.</summary>
     [HttpGet("Manifest")]
     public CarManifestDto Manifest()
     {
         var items = _car.Items();
+        // In pick order (a season's episodes in order): the player downloads in this order, first picks first.
         var ready = items.Where(i => i.State == CarFileState.Ready && i.Sha256 is not null && _car.ReadyFile(i.ItemId) is not null)
+            .OrderBy(i => i, PickOrder.Instance)
             .Select(i => new CarManifestItemDto(
                 i.ItemId,
                 i.Title,
