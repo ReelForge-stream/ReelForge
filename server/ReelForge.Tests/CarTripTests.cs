@@ -255,3 +255,176 @@ public sealed class CarTripConversionTests : IDisposable
         return (p.ExitCode, await o, await e);
     }
 }
+
+/// <summary>The worker: how many car copies run at once, and in what order. Conversions are faked (no ffmpeg).</summary>
+public sealed class CarTripWorkerTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "reelforge-carw-" + Guid.NewGuid().ToString("N")[..8]);
+    private readonly object _lock = new();
+    private readonly List<int> _started = [];
+    private readonly Dictionary<Guid, TaskCompletionSource> _gates = [];
+    private readonly List<Guid> _cancelled = [];
+    private int _now;
+    private int _max;
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_dir))
+        {
+            Directory.Delete(_dir, true);
+        }
+    }
+
+    private CarTripService New(int slots) => new(null!, null!, _dir, NullLogger<CarTripService>.Instance, FakeConvert, _ => Task.FromResult(slots));
+
+    private async Task FakeConvert(CarItem item, CancellationToken ct)
+    {
+        TaskCompletionSource gate;
+        lock (_lock)
+        {
+            _started.Add(item.EpisodeNumber ?? 0);
+            _max = Math.Max(_max, ++_now);
+            gate = _gates[item.ItemId] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        try
+        {
+            await gate.Task.WaitAsync(ct);
+            item.State = CarFileState.Ready;
+        }
+        catch (OperationCanceledException)
+        {
+            lock (_lock)
+            {
+                _cancelled.Add(item.ItemId);
+            }
+        }
+        finally
+        {
+            lock (_lock)
+            {
+                _now--;
+            }
+        }
+    }
+
+    private static List<MediaFile> Season(int count) =>
+        Enumerable.Range(1, count).Select(n => Make.Episode(@"D:\TV\show.mkv", 1, n) with { ItemId = Guid.NewGuid(), DurationTicks = TimeSpan.FromMinutes(11).Ticks }).ToList();
+
+    private async Task Until(Func<bool> ok)
+    {
+        var until = DateTime.UtcNow.AddSeconds(10);
+        while (!ok())
+        {
+            Assert.True(DateTime.UtcNow < until, "timed out");
+            await Task.Delay(10);
+        }
+    }
+
+    private int Started()
+    {
+        lock (_lock)
+        {
+            return _started.Count;
+        }
+    }
+
+    private void Finish(int episode, CarTripService car)
+    {
+        var id = car.Items().First(i => i.EpisodeNumber == episode).ItemId;
+        lock (_lock)
+        {
+            _gates[id].SetResult();
+        }
+    }
+
+    [Fact]
+    public async Task Gpu_makes_three_at_once_in_episode_order_then_the_rest()
+    {
+        var car = New(slots: 3);
+        car.Add("ava", Season(5));
+        await car.StartAsync(CancellationToken.None);
+        try
+        {
+            await Until(() => Started() == 3);
+            await Task.Delay(100); // give it the chance to (wrongly) start a 4th
+            Assert.Equal(3, Started());
+            lock (_lock)
+            {
+                Assert.Equal([1, 2, 3], _started);
+            }
+
+            Finish(1, car);
+            await Until(() => Started() == 4);
+            Finish(2, car);
+            Finish(3, car);
+            await Until(() => Started() == 5);
+            lock (_lock)
+            {
+                Assert.Equal([1, 2, 3, 4, 5], _started);
+                Assert.Equal(3, _max);
+            }
+        }
+        finally
+        {
+            await car.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task Cpu_makes_one_at_a_time()
+    {
+        var car = New(slots: 1);
+        car.Add("ava", Season(3));
+        await car.StartAsync(CancellationToken.None);
+        try
+        {
+            await Until(() => Started() == 1);
+            await Task.Delay(100);
+            Assert.Equal(1, Started());
+            Finish(1, car);
+            await Until(() => Started() == 2);
+            Assert.Equal(1, _max);
+        }
+        finally
+        {
+            await car.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task Unpicking_stops_its_conversion_and_frees_the_slot()
+    {
+        var car = New(slots: 1);
+        var season = Season(2);
+        car.Add("ava", season);
+        await car.StartAsync(CancellationToken.None);
+        try
+        {
+            await Until(() => Started() == 1);
+            Assert.True(car.Remove("ava", season[0].ItemId));
+            await Until(() => Started() == 2); // episode 2 takes the freed slot
+            lock (_lock)
+            {
+                Assert.Equal([season[0].ItemId], _cancelled);
+            }
+        }
+        finally
+        {
+            await car.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public void Next_is_the_earliest_pick_then_episode_order()
+    {
+        var t = DateTime.UtcNow;
+        CarItem Item(int ep, DateTime at) => new() { ItemId = Guid.NewGuid(), EpisodeNumber = ep, SeasonNumber = 1, AddedUtc = at, State = CarFileState.Waiting };
+        var later = Item(1, t.AddMinutes(5));
+        var ep3 = Item(3, t);
+        var ep2 = Item(2, t);
+        var done = Item(1, t.AddMinutes(-5));
+        done.State = CarFileState.Ready;
+        Assert.Same(ep2, CarTripService.NextWaiting([later, ep3, ep2, done]));
+    }
+}

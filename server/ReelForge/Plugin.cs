@@ -79,6 +79,9 @@ public sealed class PluginConfiguration : BasePluginConfiguration
     /// <summary>Gets or sets the ratings kids may pick for the car, comma-separated. Unrated titles are never offered.</summary>
     public string CarRatings { get; set; } = string.Join(",", CarTrip.DefaultRatings);
 
+    /// <summary>Gets or sets how many car copies the GPU makes at once (1-6). The CPU (x265) always makes one at a time.</summary>
+    public int CarConcurrentJobs { get; set; } = CarTrip.DefaultConcurrentJobs;
+
     public ConversionSettings ToSettings() => new()
     {
         Codec = TargetCodec,
