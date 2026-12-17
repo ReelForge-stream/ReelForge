@@ -48,7 +48,8 @@ public sealed record CarDeviceDto(string Name, DateTime LastSeenUtc, int Titles,
 
 public sealed record CarListDto(double AllowanceHours, IReadOnlyList<CarKidDto> Kids, IReadOnlyList<CarItemDto> Items, IReadOnlyList<CarDeviceDto> Devices);
 
-public sealed record CarPickRequest([Required] string Kid, [Required] Guid ItemId);
+/// <summary>Name and Color (#rrggbb) are optional: FamilyHub sends them so the car screen can show who's who.</summary>
+public sealed record CarPickRequest([Required] string Kid, [Required] Guid ItemId, string? Name = null, string? Color = null);
 
 public sealed record CarManifestItemDto(
     Guid ItemId,
@@ -65,7 +66,12 @@ public sealed record CarManifestItemDto(
     string PosterUrl,
     IReadOnlyList<string> Kids);
 
-public sealed record CarManifestDto(DateTime GeneratedUtc, IReadOnlyList<CarManifestItemDto> Items, int Pending);
+public sealed record CarKidRequest([Required] string Kid, string? Name, string? Color);
+
+/// <summary>A kid on the car screen. Name and Color are null until FamilyHub has sent them.</summary>
+public sealed record CarManifestKidDto(string Kid, string? Name, string? Color);
+
+public sealed record CarManifestDto(DateTime GeneratedUtc, IReadOnlyList<CarManifestItemDto> Items, int Pending, IReadOnlyList<CarManifestKidDto> Kids);
 
 public sealed record CarDeviceReport([Required] string Name, IReadOnlyList<Guid>? HaveItemIds, long FreeBytes, long TotalBytes, string? Version);
 
@@ -235,6 +241,7 @@ public sealed class CarController : ControllerBase
             return NotFound("There's no video file for that yet.");
         }
 
+        _car.SetKid(req.Kid, req.Name, req.Color);
         try
         {
             var devices = _car.Devices().SelectMany(d => d.HaveItemIds).ToHashSet();
@@ -244,6 +251,23 @@ public sealed class CarController : ControllerBase
         {
             return Conflict(ex.Message);
         }
+    }
+
+    /// <summary>FamilyHub sends the kids' names and colours (also for picks made before it sent them with each pick).</summary>
+    [HttpPost("Kids")]
+    public ActionResult SetKids([FromBody] IReadOnlyList<CarKidRequest> kids)
+    {
+        if (kids.Count > 50 || kids.Any(k => !CarTrip.IsValidKid(k.Kid)))
+        {
+            return BadRequest("Kid ids use letters, numbers, dots, dashes and underscores (up to 64).");
+        }
+
+        foreach (var k in kids)
+        {
+            _car.SetKid(k.Kid, k.Name, k.Color);
+        }
+
+        return NoContent();
     }
 
     [HttpDelete("Picks/{itemId}")]
@@ -273,7 +297,12 @@ public sealed class CarController : ControllerBase
                 Poster(i.SeriesId ?? i.ItemId),
                 i.Kids))
             .ToList();
-        return new CarManifestDto(DateTime.UtcNow, ready, items.Count - ready.Count);
+        // Everyone with a show on the player, in the order they first picked, with their name and colour.
+        var known = _car.Kids();
+        var kids = ready.SelectMany(i => i.Kids).Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(k => known.TryGetValue(k, out var p) ? new CarManifestKidDto(k, p.Name, p.Color) : new CarManifestKidDto(k, null, null))
+            .ToList();
+        return new CarManifestDto(DateTime.UtcNow, ready, items.Count - ready.Count, kids);
     }
 
     /// <summary>A finished car copy. Supports range requests, so an interrupted download resumes.</summary>

@@ -34,6 +34,25 @@ public class CarTripRuleTests
     public void Only_g_to_pg_is_allowed_by_default(string? rating, bool allowed) =>
         Assert.Equal(allowed, CarTrip.IsAllowed(rating, CarTrip.ParseRatings(null)));
 
+    [Theory]
+    [InlineData("  Ava ", "Ava")]
+    [InlineData("Ben\u0007", "Ben")]
+    [InlineData("   ", null)]
+    [InlineData(null, null)]
+    [InlineData("Abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz", "Abcdefghijklmnopqrstuvwxyzabcdefghijklmn")]
+    public void Kid_names_are_cleaned(string? input, string? expected) =>
+        Assert.Equal(expected, CarTrip.NormalizeKidName(input));
+
+    [Theory]
+    [InlineData("#4CC2FF", "#4cc2ff")]
+    [InlineData(" #ff8fc7 ", "#ff8fc7")]
+    [InlineData("red", null)]
+    [InlineData("#fff", null)]
+    [InlineData("url(x)", null)]
+    [InlineData(null, null)]
+    public void Kid_colours_must_be_six_digit_hex(string? input, string? expected) =>
+        Assert.Equal(expected, CarTrip.NormalizeKidColor(input));
+
     [Fact]
     public void Custom_rating_list_replaces_the_default()
     {
@@ -131,6 +150,21 @@ public sealed class CarTripServiceTests : IDisposable
         // Picking the same thing again doesn't count twice.
         car.Add("ava", [movie]);
         Assert.Equal(1.5, car.UsedBy("ava").TotalHours, 3);
+    }
+
+    [Fact]
+    public void Kid_names_and_colours_are_kept_and_survive_a_restart()
+    {
+        var car = New();
+        car.SetKid("ava", "Ava", "#4CC2FF");
+        car.SetKid("ava", null, "#FF8FC7"); // only the colour changes
+        car.SetKid("ben", null, "not a colour"); // nothing usable: nothing stored
+        var again = New().Kids();
+
+        var ava = again["AVA"];
+        Assert.Equal("Ava", ava.Name);
+        Assert.Equal("#ff8fc7", ava.Color);
+        Assert.False(again.ContainsKey("ben"));
     }
 
     [Fact]
