@@ -63,6 +63,27 @@ public static partial class CarTrip
     /// <summary>Kid ids come from FamilyHub. Kept simple so they're safe in URLs, file names and logs.</summary>
     public static bool IsValidKid(string? kid) => kid is not null && KidId().IsMatch(kid);
 
+    /// <summary>A kid's first name as the car screen shows it: trimmed, no control characters, at most 40 characters.</summary>
+    public static string? NormalizeKidName(string? name)
+    {
+        if (name is null)
+        {
+            return null;
+        }
+
+        var clean = new string(name.Where(c => !char.IsControl(c)).ToArray()).Trim();
+        if (clean.Length > 40)
+        {
+            clean = clean[..40].TrimEnd();
+        }
+
+        return clean.Length > 0 ? clean : null;
+    }
+
+    /// <summary>A kid's colour as #rrggbb, or null if it isn't one.</summary>
+    public static string? NormalizeKidColor(string? color) =>
+        color is not null && KidColor().IsMatch(color.Trim()) ? color.Trim().ToLowerInvariant() : null;
+
     /// <summary>The single car-copy size: 720p HEVC, never more bits than the source had.</summary>
     public static DownloadOption Option(MediaFile f)
     {
@@ -115,4 +136,7 @@ public static partial class CarTrip
 
     [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")]
     private static partial Regex KidId();
+
+    [GeneratedRegex(@"^#[0-9A-Fa-f]{6}$")]
+    private static partial Regex KidColor();
 }

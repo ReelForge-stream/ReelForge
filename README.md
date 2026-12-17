@@ -106,9 +106,9 @@ Kids pick shows in [FamilyHub](https://github.com/thefamilyhub-online/familyhub)
 | `GET Catalog?search=&kind=movie\|series` | FamilyHub | Kid-safe movies and series, with posters |
 | `GET Catalog/{seriesId}/Episodes` | FamilyHub | Seasons and episodes of a series |
 | `GET Picks?kid=` | FamilyHub | Picks with status (waiting, converting, ready, in the car) and hours used |
-| `POST Picks` `{kid, itemId}` | FamilyHub | Pick a movie, episode or whole season (409 with a kid-friendly message when over the allowance) |
+| `POST Picks` `{kid, itemId, name?, color?}` | FamilyHub | Pick a movie, episode or whole season (409 with a kid-friendly message when over the allowance). `name` and `color` (#rrggbb) are remembered for the car screen |
 | `DELETE Picks/{itemId}?kid=` | FamilyHub | Unpick |
-| `GET Manifest` | Player | Every ready copy with size, SHA-256 and download URL |
+| `GET Manifest` | Player | Every ready copy with size, SHA-256 and download URL, plus each kid with a show on it (id, name, colour) |
 | `GET Files/{itemId}` | Player | The copy (supports resume) |
 | `POST Devices` `{name, haveItemIds, freeBytes, totalBytes}` | Player | Reports what's in the car |
 

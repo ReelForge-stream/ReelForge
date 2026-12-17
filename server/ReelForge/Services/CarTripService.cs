@@ -84,11 +84,21 @@ public sealed class CarDevice
     public string? Version { get; set; }
 }
 
+/// <summary>A kid's name and colour, as FamilyHub sends them with each pick, for the car screen's "Who's picking?".</summary>
+public sealed class CarKid
+{
+    public string? Name { get; set; }
+
+    public string? Color { get; set; }
+}
+
 internal sealed class CarTripState
 {
     public List<CarItem> Items { get; set; } = [];
 
     public Dictionary<string, CarDevice> Devices { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public Dictionary<string, CarKid> Kids { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 /// <summary>
@@ -171,6 +181,38 @@ public sealed class CarTripService : BackgroundService
         lock (_gate)
         {
             return _state.Items.Select(i => i.Copy()).ToList();
+        }
+    }
+
+    /// <summary>Remembers a kid's name and colour. Only what was sent changes; nothing is saved if nothing changed.</summary>
+    public void SetKid(string kid, string? name, string? color)
+    {
+        name = CarTrip.NormalizeKidName(name);
+        color = CarTrip.NormalizeKidColor(color);
+        if (name is null && color is null)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            var k = _state.Kids.TryGetValue(kid, out var have) ? have : new CarKid();
+            var next = new CarKid { Name = name ?? k.Name, Color = color ?? k.Color };
+            if (next.Name == k.Name && next.Color == k.Color && have is not null)
+            {
+                return;
+            }
+
+            _state.Kids[kid] = next;
+            Save();
+        }
+    }
+
+    public IReadOnlyDictionary<string, CarKid> Kids()
+    {
+        lock (_gate)
+        {
+            return _state.Kids.ToDictionary(p => p.Key, p => new CarKid { Name = p.Value.Name, Color = p.Value.Color }, StringComparer.OrdinalIgnoreCase);
         }
     }
 
@@ -536,6 +578,7 @@ public sealed class CarTripService : BackgroundService
                 if (s is not null)
                 {
                     s.Devices = new Dictionary<string, CarDevice>(s.Devices, StringComparer.OrdinalIgnoreCase);
+                    s.Kids = new Dictionary<string, CarKid>(s.Kids ?? [], StringComparer.OrdinalIgnoreCase);
                     return s;
                 }
             }
