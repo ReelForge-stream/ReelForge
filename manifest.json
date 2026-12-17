@@ -3,6 +3,14 @@
     "guid": "6f1d0c52-8a3e-4c1b-9b7e-3d5a2e9f4c71",
     "versions": [
       {
+        "version": "1.1.5.0",
+        "changelog": "https://github.com/ReelForge-stream/ReelForge/releases/tag/v1.1.5",
+        "targetAbi": "12.2.0.0",
+        "sourceUrl": "https://github.com/ReelForge-stream/ReelForge/releases/download/v1.1.5/ReelForge_1.1.5.0.zip",
+        "checksum": "469402f6453bc8300f7864e5816bde91",
+        "timestamp": "2026-12-17T04:45:11Z"
+      },
+      {
         "version": "1.1.4.0",
         "changelog": "https://github.com/ReelForge-stream/ReelForge/releases/tag/v1.1.4",
         "targetAbi": "12.2.0.0",
