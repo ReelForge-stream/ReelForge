@@ -66,6 +66,8 @@ public sealed record CarManifestItemDto(
     string PosterUrl,
     IReadOnlyList<string> Kids);
 
+public sealed record CarKidRequest([Required] string Kid, string? Name, string? Color);
+
 /// <summary>A kid on the car screen. Name and Color are null until FamilyHub has sent them.</summary>
 public sealed record CarManifestKidDto(string Kid, string? Name, string? Color);
 
@@ -249,6 +251,23 @@ public sealed class CarController : ControllerBase
         {
             return Conflict(ex.Message);
         }
+    }
+
+    /// <summary>FamilyHub sends the kids' names and colours (also for picks made before it sent them with each pick).</summary>
+    [HttpPost("Kids")]
+    public ActionResult SetKids([FromBody] IReadOnlyList<CarKidRequest> kids)
+    {
+        if (kids.Count > 50 || kids.Any(k => !CarTrip.IsValidKid(k.Kid)))
+        {
+            return BadRequest("Kid ids use letters, numbers, dots, dashes and underscores (up to 64).");
+        }
+
+        foreach (var k in kids)
+        {
+            _car.SetKid(k.Kid, k.Name, k.Color);
+        }
+
+        return NoContent();
     }
 
     [HttpDelete("Picks/{itemId}")]
