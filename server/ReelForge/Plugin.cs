@@ -22,6 +22,10 @@ public sealed class Plugin : BasePlugin<PluginConfiguration>
         Instance = this;
         DataDirectory = Path.Combine(applicationPaths.DataPath, "reelforge");
         Directory.CreateDirectory(DataDirectory);
+        if (CarTrip.MigrateAllowance(Configuration))
+        {
+            SaveConfiguration();
+        }
     }
 
     public static Plugin? Instance { get; private set; }
@@ -75,6 +79,9 @@ public sealed class PluginConfiguration : BasePluginConfiguration
 
     /// <summary>Gets or sets how many hours of shows each kid may pick for the car (Car Trip / Backseat Cinema).</summary>
     public double CarAllowanceHours { get; set; } = CarTrip.DefaultAllowanceHours;
+
+    /// <summary>Gets or sets which allowance migration ran: 2 = a saved old default of 15 hours became 45.</summary>
+    public int CarAllowanceVersion { get; set; }
 
     /// <summary>Gets or sets the ratings kids may pick for the car, comma-separated. Unrated titles are never offered.</summary>
     public string CarRatings { get; set; } = string.Join(",", CarTrip.DefaultRatings);
