@@ -46,7 +46,8 @@ public sealed record CarKidDto(string Kid, double UsedHours, double AllowanceHou
 
 public sealed record CarDeviceDto(string Name, DateTime LastSeenUtc, int Titles, long FreeBytes, long TotalBytes, string? Version);
 
-public sealed record CarListDto(double AllowanceHours, IReadOnlyList<CarKidDto> Kids, IReadOnlyList<CarItemDto> Items, IReadOnlyList<CarDeviceDto> Devices);
+/// <summary>Problem: why no car copies can be made right now (they wait meanwhile), or null.</summary>
+public sealed record CarListDto(double AllowanceHours, IReadOnlyList<CarKidDto> Kids, IReadOnlyList<CarItemDto> Items, IReadOnlyList<CarDeviceDto> Devices, string? Problem = null);
 
 /// <summary>Name and Color (#rrggbb) are optional: FamilyHub sends them so the car screen can show who's who.</summary>
 public sealed record CarPickRequest([Required] string Kid, [Required] Guid ItemId, string? Name = null, string? Color = null);
@@ -183,7 +184,7 @@ public sealed class CarController : ControllerBase
             .Select(i => ToDto(i, onPlayer.Contains(i.ItemId)))
             .ToList();
         var deviceDtos = devices.Select(d => new CarDeviceDto(d.Name, d.LastSeenUtc, d.HaveItemIds.Count, d.FreeBytes, d.TotalBytes, d.Version)).ToList();
-        return new CarListDto(CarTripService.AllowanceHours, kids, shown, deviceDtos);
+        return new CarListDto(CarTripService.AllowanceHours, kids, shown, deviceDtos, _car.Problem);
     }
 
     /// <summary>Adds a movie, an episode or a whole season to a kid's picks. All or nothing against their allowance.</summary>
