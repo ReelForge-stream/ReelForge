@@ -373,6 +373,54 @@ public sealed class CarTripWorkerTests : IDisposable
     }
 
     [Fact]
+    public async Task With_no_encoder_nothing_starts_and_nothing_fails()
+    {
+        var car = New(slots: 0);
+        car.Add("ava", Season(3));
+        await car.StartAsync(CancellationToken.None);
+        try
+        {
+            await Task.Delay(200);
+            Assert.Equal(0, Started());
+            Assert.All(car.Items(), i => Assert.Equal(CarFileState.Waiting, i.State));
+        }
+        finally
+        {
+            await car.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task Picks_that_failed_for_want_of_an_encoder_wait_again_after_an_update()
+    {
+        var first = New(slots: 0);
+        first.Add("ava", Season(2));
+        string file = Path.Combine(_dir, "car-trip.json");
+        var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!;
+        var items = json["Items"]!.AsArray();
+        items[0]!["State"] = "Failed";
+        items[0]!["Error"] = CarTripService.OldNoEncoderError;
+        items[1]!["State"] = "Failed";
+        items[1]!["Error"] = "The conversion failed."; // a real failure stays put
+        File.WriteAllText(file, json.ToJsonString());
+
+        var car = New(slots: 0);
+        await car.StartAsync(CancellationToken.None);
+        try
+        {
+            await Until(() => car.Items().Any(i => i.State == CarFileState.Waiting));
+            var list = car.Items().OrderBy(i => i.EpisodeNumber).ToList();
+            Assert.Equal(CarFileState.Waiting, list[0].State);
+            Assert.Null(list[0].Error);
+            Assert.Equal(CarFileState.Failed, list[1].State);
+        }
+        finally
+        {
+            await car.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
     public async Task Gpu_makes_three_at_once_in_episode_order_then_the_rest()
     {
         var car = New(slots: 3);
@@ -460,5 +508,38 @@ public sealed class CarTripWorkerTests : IDisposable
         var done = Item(1, t.AddMinutes(-5));
         done.State = CarFileState.Ready;
         Assert.Same(ep2, CarTripService.NextWaiting([later, ep3, ep2, done]));
+    }
+}
+
+public class EncoderRetryTests
+{
+    private static readonly DateTime Now = new(2026, 12, 17, 21, 0, 0, DateTimeKind.Utc);
+
+    [Fact]
+    public void A_broken_result_is_tried_again_after_two_minutes_a_good_one_is_kept()
+    {
+        var broken = new EncoderReport { Working = ["libx264"] };
+        var good = new EncoderReport { Working = ["hevc_nvenc"] };
+        Assert.True(EncoderProbe.StillGood(broken, Now, Now.AddMinutes(1)));
+        Assert.False(EncoderProbe.StillGood(broken, Now, Now.AddMinutes(3)));
+        Assert.True(EncoderProbe.StillGood(good, Now, Now.AddDays(3)));
+        Assert.False(EncoderProbe.StillGood(null, Now, Now));
+        Assert.True(new EncoderReport { Working = ["libx265"] }.CanMakeHevc);
+        Assert.False(broken.CanMakeHevc);
+    }
+
+    [Fact]
+    public void The_problem_says_why_in_a_line()
+    {
+        Assert.Null(EncoderProbe.Problem("ffmpeg.exe", ["hevc_nvenc"], new Dictionary<string, string>()));
+        Assert.Contains("Jellyfin hasn't set where ffmpeg is", EncoderProbe.Problem("", [], new Dictionary<string, string>()));
+        var errors = new Dictionary<string, string>
+        {
+            ["hevc_nvenc"] = "OpenEncodeSessionEx failed: out of memory (10)",
+            ["libx265"] = "Unknown encoder 'libx265'\nsecond line",
+        };
+        Assert.Equal("Unknown encoder 'libx265'", EncoderProbe.Problem("ffmpeg.exe", ["libx264"], errors));
+        Assert.Equal("OpenEncodeSessionEx failed: out of memory (10)", EncoderProbe.Problem("ffmpeg.exe", [], new Dictionary<string, string> { ["hevc_nvenc"] = errors["hevc_nvenc"], ["libx265"] = "" }));
+        Assert.Contains("car copies right now (Unknown encoder", CarTripService.ProblemText("Unknown encoder 'libx265'"));
     }
 }

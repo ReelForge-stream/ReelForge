@@ -120,6 +120,7 @@ public sealed class CarTripService : BackgroundService
     private readonly Func<CarItem, CancellationToken, Task> _convert;
     private readonly Func<CancellationToken, Task<int>> _slots;
     private CarTripState _state;
+    private volatile string? _problem;
     private TaskCompletionSource _pulse = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public CarTripService(LibraryReader reader, EncoderProbe probe, IApplicationPaths paths, ILogger<CarTripService> logger)
@@ -149,17 +150,41 @@ public sealed class CarTripService : BackgroundService
     /// <summary>How many car copies the GPU makes at once. Quadro cards have no NVENC session limit; 1 when it's x265 on the CPU.</summary>
     public static int GpuJobs => Math.Clamp(Plugin.Instance?.Configuration.CarConcurrentJobs ?? CarTrip.DefaultConcurrentJobs, 1, 6);
 
+    /// <summary>
+    /// Why car copies can't be made right now (no working HEVC encoder), or null. While it's set nothing is converted
+    /// and nothing fails: the picks wait, and start by themselves once the encoder works again.
+    /// </summary>
+    public string? Problem => _problem;
+
+    /// <summary>What a parent sees while nothing can make HEVC.</summary>
+    internal static string ProblemText(string? why) =>
+        $"ReelForge can't make car copies right now ({why ?? "no HEVC encoder works"}). The shows will start by themselves when it can.";
+
+    /// <summary>The old message from before car copies waited for the encoder. Those picks get another go at startup.</summary>
+    internal const string OldNoEncoderError = "This server's ffmpeg can't make HEVC video.";
+
     private async Task<int> SlotsAsync(CancellationToken ct)
     {
         try
         {
-            return (await _probe.GetAsync(ct: ct).ConfigureAwait(false)).Working.Contains("hevc_nvenc") ? GpuJobs : 1;
+            var report = await _probe.GetAsync(ct: ct).ConfigureAwait(false);
+            if (!report.CanMakeHevc)
+            {
+                _problem = ProblemText(report.Problem);
+                return 0; // wait; the probe tries again every couple of minutes
+            }
+
+            _problem = null;
+            return report.Working.Contains("hevc_nvenc") ? GpuJobs : 1;
         }
         catch (Exception) when (!ct.IsCancellationRequested)
         {
             return 1;
         }
     }
+
+    /// <summary>Thrown when there's no encoder: the title goes back to waiting instead of failing.</summary>
+    private sealed class NoEncoderException(string? why) : Exception(why);
 
     /// <summary>Wakes the worker: something was picked, or a conversion finished.</summary>
     private void Wake() => Interlocked.Exchange(ref _pulse, new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
@@ -347,12 +372,16 @@ public sealed class CarTripService : BackgroundService
         lock (_gate)
         {
             // Whatever was mid-conversion when the server stopped starts over; copies that went missing are made again.
+            // Titles that failed only because the encoder wasn't working get another go.
             foreach (var i in _state.Items)
             {
-                if (i.State == CarFileState.Converting || (i.State == CarFileState.Ready && !File.Exists(FinalPath(i.ItemId))))
+                if (i.State == CarFileState.Converting
+                    || (i.State == CarFileState.Ready && !File.Exists(FinalPath(i.ItemId)))
+                    || (i.State == CarFileState.Failed && i.Error == OldNoEncoderError))
                 {
                     i.State = CarFileState.Waiting;
                     i.Progress = 0;
+                    i.Error = null;
                 }
             }
 
@@ -445,7 +474,7 @@ public sealed class CarTripService : BackgroundService
             bool cpu = report.Working.Contains("libx265");
             if (!gpu && !cpu)
             {
-                throw new InvalidOperationException("This server's ffmpeg can't make HEVC video.");
+                throw new NoEncoderException(report.Problem);
             }
 
             var option = CarTrip.Option(file);
@@ -482,6 +511,21 @@ public sealed class CarTripService : BackgroundService
                 live.ReadyUtc = DateTime.UtcNow;
                 live.Error = null;
                 Save();
+            }
+        }
+        catch (NoEncoderException ex)
+        {
+            // Not this title's fault: it waits, and the worker holds off until the encoder works again.
+            _problem = ProblemText(ex.Message);
+            TryDelete(part);
+            lock (_gate)
+            {
+                if (_state.Items.FirstOrDefault(i => i.ItemId == item.ItemId) is { } live)
+                {
+                    live.State = CarFileState.Waiting;
+                    live.Progress = 0;
+                    Save();
+                }
             }
         }
         catch (OperationCanceledException)
