@@ -11,10 +11,34 @@ public static partial class CarTrip
     /// <summary>The car screen is 15.6" 1080p; 720p looks the same there and is half the size.</summary>
     public const int MaxWidth = 1280;
 
-    /// <summary>About 0.75 GB an hour with audio, so 15 hours per kid is roughly 11 GB.</summary>
+    /// <summary>About 0.75 GB an hour with audio, so 45 hours per kid is roughly 34 GB (about 100 GB for three kids).</summary>
     public const long TargetVideoBitrate = 1_500_000;
 
-    public const double DefaultAllowanceHours = 15;
+    public const double DefaultAllowanceHours = 45;
+
+    /// <summary>The allowance before 45. A saved setting still at it is moved up once (<see cref="MigrateAllowance"/>).</summary>
+    public const double OldDefaultAllowanceHours = 15;
+
+    /// <summary>
+    /// Jellyfin saves the plugin's settings, defaults included, so a server set up with 15 hours keeps 15 after the
+    /// default changes. Moves a saved 15 to the new default, once; a limit someone chose themselves stays.
+    /// Returns true when it changed something (then save).
+    /// </summary>
+    public static bool MigrateAllowance(ReelForge.PluginConfiguration c)
+    {
+        if (c.CarAllowanceVersion >= 2)
+        {
+            return false;
+        }
+
+        if (c.CarAllowanceHours == OldDefaultAllowanceHours)
+        {
+            c.CarAllowanceHours = DefaultAllowanceHours;
+        }
+
+        c.CarAllowanceVersion = 2;
+        return true;
+    }
 
     /// <summary>Car copies made at once on an NVENC GPU, so a whole season is ready sooner.</summary>
     public const int DefaultConcurrentJobs = 3;

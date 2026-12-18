@@ -93,7 +93,7 @@ To preview the UI without a server, add `?demo` to the URL (for example `http://
 Kids pick shows in [FamilyHub](https://github.com/thefamilyhub-online/familyhub); ReelForge makes a small copy of each, and the
 [Backseat Cinema](https://github.com/ReelForge-stream/BackseatCinema) player in the car downloads them on the home network.
 - **Kid-safe:** only titles rated **G to PG** are offered (G, PG, TV-Y, TV-Y7, TV-G, TV-PG). Unrated titles never are. Episodes use their series' rating.
-- **Allowance:** each kid gets **15 hours** of picks. A whole season goes in all at once or not at all. A title two kids both pick is stored once but counts for both.
+- **Allowance:** each kid gets **45 hours** of picks. A whole season goes in all at once or not at all. A title two kids both pick is stored once but counts for both.
 - **The copy:** 720p **HEVC** (8-bit Main, what the Raspberry Pi 5 decodes in hardware), stereo AAC, MP4, about 0.75 GB an hour. Made on the GPU (NVENC), or with x265 if the card can't.
 - **Starts the moment a kid picks.** The GPU makes **3 copies at once** (`CarConcurrentJobs`, 1-6; the CPU does one at a time), in the order kids picked them, a season's episodes in order. The player downloads in that order too, so the first picks are in the car first.
 - Copies live in `<data>\reelforge\car\` and are deleted once no kid has them picked. The player checks each download against its SHA-256.

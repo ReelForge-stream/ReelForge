@@ -81,6 +81,27 @@ public class CarTripRuleTests
     }
 
     [Fact]
+    public void A_saved_15_hours_becomes_45_once_and_a_chosen_limit_stays()
+    {
+        Assert.Equal(45, CarTrip.DefaultAllowanceHours);
+        Assert.Equal(45, new ReelForge.PluginConfiguration().CarAllowanceHours);
+
+        var old = new ReelForge.PluginConfiguration { CarAllowanceHours = 15 };
+        Assert.True(CarTrip.MigrateAllowance(old));
+        Assert.Equal(45, old.CarAllowanceHours);
+        Assert.False(CarTrip.MigrateAllowance(old));
+
+        var chosen = new ReelForge.PluginConfiguration { CarAllowanceHours = 20 };
+        Assert.True(CarTrip.MigrateAllowance(chosen));
+        Assert.Equal(20, chosen.CarAllowanceHours);
+
+        // Once migrated, setting 15 on purpose sticks.
+        chosen.CarAllowanceHours = 15;
+        Assert.False(CarTrip.MigrateAllowance(chosen));
+        Assert.Equal(15, chosen.CarAllowanceHours);
+    }
+
+    [Fact]
     public void Car_copy_is_720p_and_never_more_bits_than_the_source()
     {
         var big = Make.Movie(@"D:\a.mkv", videoMbps: 10);
@@ -171,7 +192,7 @@ public sealed class CarTripServiceTests : IDisposable
     public void A_season_over_the_allowance_is_refused_whole()
     {
         var car = New();
-        car.Add("ava", [Make.Movie(@"D:\m.mkv", duration: TimeSpan.FromHours(14))]);
+        car.Add("ava", [Make.Movie(@"D:\m.mkv", duration: TimeSpan.FromHours(44))]);
         var season = Enumerable.Range(1, 6).Select(n => Ep(n)).ToList(); // 2.5 hours
 
         var ex = Assert.Throws<InvalidOperationException>(() => car.Add("ava", season));
