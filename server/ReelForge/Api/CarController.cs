@@ -50,7 +50,8 @@ public sealed record CarDeviceDto(string Name, DateTime LastSeenUtc, int Titles,
 public sealed record CarListDto(double AllowanceHours, IReadOnlyList<CarKidDto> Kids, IReadOnlyList<CarItemDto> Items, IReadOnlyList<CarDeviceDto> Devices, string? Problem = null);
 
 /// <summary>Name and Color (#rrggbb) are optional: FamilyHub sends them so the car screen can show who's who.</summary>
-public sealed record CarPickRequest([Required] string Kid, [Required] Guid ItemId, string? Name = null, string? Color = null);
+/// <summary>AnyRating: a grown-up picking (FamilyHub's Settings) may pick any rating; kids get G to PG.</summary>
+public sealed record CarPickRequest([Required] string Kid, [Required] Guid ItemId, string? Name = null, string? Color = null, bool AnyRating = false);
 
 public sealed record CarManifestItemDto(
     Guid ItemId,
@@ -99,9 +100,9 @@ public sealed class CarController : ControllerBase
     [HttpGet("Settings")]
     public CarSettingsDto Settings() => new(CarTripService.AllowanceHours, CarTripService.Ratings.Order().ToList());
 
-    /// <summary>Movies and series kids are allowed to pick (G to PG by default), with posters.</summary>
+    /// <summary>Movies and series kids are allowed to pick (G to PG by default), with posters; every rating with anyRating (grown-ups).</summary>
     [HttpGet("Catalog")]
-    public CarCatalogDto Catalog([FromQuery] string? search, [FromQuery] string? kind, [FromQuery] int start = 0, [FromQuery] int limit = 60)
+    public CarCatalogDto Catalog([FromQuery] string? search, [FromQuery] string? kind, [FromQuery] int start = 0, [FromQuery] int limit = 60, [FromQuery] bool anyRating = false)
     {
         var types = kind?.ToLowerInvariant() switch
         {
@@ -117,7 +118,7 @@ public sealed class CarController : ControllerBase
 
         var allowed = CarTripService.Ratings;
         var all = _library.GetItemList(query)
-            .Where(i => CarTrip.IsAllowed(i.OfficialRating, allowed))
+            .Where(i => anyRating || CarTrip.IsAllowed(i.OfficialRating, allowed))
             .OrderBy(i => i.SortName ?? i.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
         var page = all.Skip(Math.Max(0, start)).Take(Math.Clamp(limit, 1, 200)).Select(i => new CarCatalogEntryDto(
@@ -134,9 +135,9 @@ public sealed class CarController : ControllerBase
 
     /// <summary>A series' seasons and episodes, for picking a whole season or single episodes.</summary>
     [HttpGet("Catalog/{seriesId}/Episodes")]
-    public ActionResult<CarSeriesDto> Episodes([FromRoute] Guid seriesId)
+    public ActionResult<CarSeriesDto> Episodes([FromRoute] Guid seriesId, [FromQuery] bool anyRating = false)
     {
-        if (_library.GetItemById(seriesId) is not Series series || !CarTrip.IsAllowed(series.OfficialRating, CarTripService.Ratings))
+        if (_library.GetItemById(seriesId) is not Series series || !(anyRating || CarTrip.IsAllowed(series.OfficialRating, CarTripService.Ratings)))
         {
             return NotFound();
         }
@@ -203,11 +204,12 @@ public sealed class CarController : ControllerBase
         }
 
         var allowed = CarTripService.Ratings;
+        bool Allowed(string? rating) => req.AnyRating || CarTrip.IsAllowed(rating, allowed);
         IReadOnlyList<BaseItem> titles;
         switch (item)
         {
             case Movie m:
-                if (!CarTrip.IsAllowed(m.OfficialRating, allowed))
+                if (!Allowed(m.OfficialRating))
                 {
                     return StatusCode(403, "That one isn't on the kids' list.");
                 }
@@ -215,7 +217,7 @@ public sealed class CarController : ControllerBase
                 titles = [m];
                 break;
             case Episode e:
-                if (!CarTrip.IsAllowed(e.Series?.OfficialRating ?? e.OfficialRating, allowed))
+                if (!Allowed(e.Series?.OfficialRating ?? e.OfficialRating))
                 {
                     return StatusCode(403, "That one isn't on the kids' list.");
                 }
@@ -223,7 +225,7 @@ public sealed class CarController : ControllerBase
                 titles = [e];
                 break;
             case Season s:
-                if (!CarTrip.IsAllowed(s.Series?.OfficialRating, allowed))
+                if (!Allowed(s.Series?.OfficialRating))
                 {
                     return StatusCode(403, "That one isn't on the kids' list.");
                 }
