@@ -22,9 +22,10 @@ The app isn't in the Play Store. You install it once; after that it updates itse
 
 **2. Download and install ReelForge**
 
-1. Open Downloader and enter the address of the APK from the latest release:
-   `https://github.com/ReelForge-stream/ReelForge/releases/latest`
-   then pick **ReelForge-AndroidTV-x.y.z.apk**.
+1. Open Downloader and type your server's address followed by `/reelforge/tv/apk`, for example
+   `192.168.1.10:8096/reelforge/tv/apk`. The server hands out the app that matches its own version
+   (it fetches it from the GitHub release once). The same steps, with your server's address filled in,
+   are in the ReelForge web app: profile menu › **Get the TV app** › Google TV.
 2. Choose **Install**, then **Open**. You can delete the APK file afterwards when Downloader asks.
 3. ReelForge appears in your apps row. Long-press it → Move to put it up front.
 

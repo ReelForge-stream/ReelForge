@@ -1467,3 +1467,8 @@ a.cast-card:hover .cast-name { color: var(--ember); }
   .player.party-open .player-place { right: 420px; }
   .player.party-open .party-toasts { left: calc((100% - 412px) / 2); }
 }
+.tv-pick { display: inline-flex; gap: 4px; padding: 4px; margin-bottom: 16px; border-radius: 24px; background: var(--deep, #121922); border: 1px solid var(--line); flex-wrap: wrap; }
+.tv-pick button { height: 40px; padding: 0 18px; border: 0; border-radius: 20px; background: transparent; color: var(--fg); font: 600 0.95rem var(--text); cursor: pointer; }
+.tv-pick button.on { background: var(--ember); color: var(--ember-ink, #17202A); }
+.tv-pick button:focus-visible { outline: 2px solid var(--ember); outline-offset: 2px; }
+.tv-address code { display: inline-block; padding: 10px 16px; border-radius: 10px; background: var(--deep, #121922); border: 1px solid var(--line); font-size: 1.15rem; letter-spacing: 0.02em; word-break: break-all; }

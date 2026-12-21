@@ -323,7 +323,7 @@ export class Api {
 
   /** The TV app download that matches this server's version ("Get the TV app"). */
   tvApp() {
-    return this.get<{ Version: string; RokuDownloadUrl: string; ReleaseUrl: string }>('/ReelForge/Tv/App');
+    return this.get<{ Version: string; RokuDownloadUrl: string; ReleaseUrl: string; AndroidDownloadUrl?: string; AndroidShortPath?: string }>('/ReelForge/Tv/App');
   }
 
   seasons(seriesId: string) {
