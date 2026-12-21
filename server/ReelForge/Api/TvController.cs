@@ -26,7 +26,7 @@ public sealed record TvDto(
     DateTime StatusUtc);
 
 /// <summary>Where to get the TV app for this server's version ("Get the TV app" page).</summary>
-public sealed record TvAppDto(string Version, string RokuDownloadUrl, string ReleaseUrl);
+public sealed record TvAppDto(string Version, string RokuDownloadUrl, string ReleaseUrl, string AndroidDownloadUrl, string AndroidShortPath);
 
 public sealed record TvListDto(string ServerVersion, IReadOnlyList<TvDto> Tvs);
 
@@ -49,7 +49,33 @@ public sealed class TvCheckInController : ControllerBase
         return new TvAppDto(
             v,
             string.Format(inv, TvUpdater.ReleaseAssetUrl, v),
-            string.Format(inv, "https://github.com/ReelForge-stream/ReelForge/releases/tag/v{0}", v));
+            string.Format(inv, "https://github.com/ReelForge-stream/ReelForge/releases/tag/v{0}", v),
+            string.Format(inv, TvUpdater.AndroidAssetUrl, v),
+            "/reelforge/tv/apk");
+    }
+
+    /// <summary>
+    /// The Google TV app, straight from this server: short enough to type into the Downloader app with a remote
+    /// (e.g. 192.168.1.10:8096/reelforge/tv/apk). Anyone on the network can fetch it; it's the public release file.
+    /// </summary>
+    [HttpGet("Apk")]
+    [AllowAnonymous]
+    public async Task<ActionResult> Apk(CancellationToken ct)
+    {
+        try
+        {
+            string path = await _tvs.GetAndroidApkAsync(ct).ConfigureAwait(false);
+            return PhysicalFile(path, "application/vnd.android.package-archive", Path.GetFileName(path));
+        }
+        catch (FileNotFoundException ex)
+        {
+            // Plain text: Downloader shows the reply as-is
+            return new ContentResult { StatusCode = 404, ContentType = "text/plain; charset=utf-8", Content = ex.Message + ". It appears with the next release once the app's signing key is set up (tv/android/README.md)." };
+        }
+        catch (HttpRequestException)
+        {
+            return new ContentResult { StatusCode = 502, ContentType = "text/plain; charset=utf-8", Content = "Couldn't download the Google TV app from GitHub. Check that this server is online." };
+        }
     }
 
     [HttpPost("CheckIn")]

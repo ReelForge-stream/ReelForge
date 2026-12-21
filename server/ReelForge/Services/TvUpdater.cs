@@ -60,6 +60,9 @@ public sealed partial class TvUpdater
 {
     public const string ReleaseAssetUrl = "https://github.com/ReelForge-stream/ReelForge/releases/download/v{0}/ReelForge-Roku-{0}.zip";
 
+    /// <summary>The Google TV / Android TV app of a release ({0} = version).</summary>
+    public const string AndroidAssetUrl = "https://github.com/ReelForge-stream/ReelForge/releases/download/v{0}/ReelForge-AndroidTV-{0}.apk";
+
     /// <summary>A TV whose automatic install failed isn't retried for this long (the admin can still press Update now).</summary>
     public static readonly TimeSpan RetryAfter = TimeSpan.FromHours(6);
 
@@ -394,7 +397,7 @@ public sealed partial class TvUpdater
         await _downloadGate.WaitAsync(ct).ConfigureAwait(false); // several TVs may update at once; download once
         try
         {
-            return await DownloadPackageAsync(version, ct).ConfigureAwait(false);
+            return await DownloadReleaseFileAsync($"ReelForge-Roku-{version}.zip", "roku", "Roku app", version, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -402,26 +405,46 @@ public sealed partial class TvUpdater
         }
     }
 
-    private async Task<string> DownloadPackageAsync(string version, CancellationToken ct)
+    /// <summary>
+    /// The Google TV app (.apk) matching this server, downloaded once from the GitHub release and kept, so a TV can
+    /// fetch it from the server at a short address that's easy to type with a remote.
+    /// </summary>
+    public async Task<string> GetAndroidApkAsync(CancellationToken ct)
     {
-        string dir = Path.Combine(_dataDir, "roku");
+        string version = TargetVersion;
+        await _downloadGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await DownloadReleaseFileAsync($"ReelForge-AndroidTV-{version}.apk", "android", "Google TV app", version, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _downloadGate.Release();
+        }
+    }
+
+    /// <summary>A file attached to this version's GitHub release, kept in the data folder (only the current version).</summary>
+    private async Task<string> DownloadReleaseFileAsync(string fileName, string folder, string what, string version, CancellationToken ct)
+    {
+        string dir = Path.Combine(_dataDir, folder);
         Directory.CreateDirectory(dir);
-        string path = Path.Combine(dir, $"ReelForge-Roku-{version}.zip");
+        string path = Path.Combine(dir, fileName);
         if (File.Exists(path) && new FileInfo(path).Length > 0)
         {
             return path;
         }
 
-        foreach (var old in Directory.GetFiles(dir, "ReelForge-Roku-*"))
+        string prefix = fileName[..(fileName.LastIndexOf('-') + 1)]; // "ReelForge-Roku-"
+        foreach (var old in Directory.GetFiles(dir, prefix + "*"))
         {
             File.Delete(old); // only the current version is ever needed
         }
 
-        string url = string.Format(System.Globalization.CultureInfo.InvariantCulture, ReleaseAssetUrl, version);
+        string url = $"https://github.com/ReelForge-stream/ReelForge/releases/download/v{version}/{fileName}";
         using var resp = await Download.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (resp.StatusCode == HttpStatusCode.NotFound)
         {
-            throw new InvalidOperationException($"ReelForge {version} has no Roku app on GitHub yet");
+            throw new FileNotFoundException($"ReelForge {version} has no {what} on GitHub yet");
         }
 
         resp.EnsureSuccessStatusCode();
