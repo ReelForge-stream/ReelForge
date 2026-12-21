@@ -69,11 +69,12 @@ public sealed class TvCheckInController : ControllerBase
         }
         catch (FileNotFoundException ex)
         {
-            return NotFound(ex.Message + ". It appears with the next release once the app's signing key is set up (tv/android/README.md).");
+            // Plain text: Downloader shows the reply as-is
+            return new ContentResult { StatusCode = 404, ContentType = "text/plain; charset=utf-8", Content = ex.Message + ". It appears with the next release once the app's signing key is set up (tv/android/README.md)." };
         }
         catch (HttpRequestException)
         {
-            return StatusCode(502, "Couldn't download the Google TV app from GitHub. Check that this server is online.");
+            return new ContentResult { StatusCode = 502, ContentType = "text/plain; charset=utf-8", Content = "Couldn't download the Google TV app from GitHub. Check that this server is online." };
         }
     }
 
