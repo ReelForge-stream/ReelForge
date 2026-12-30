@@ -270,6 +270,21 @@ export interface HeldFile {
 export type TargetCodec = 'Hevc' | 'Av1';
 export type QualityPreset = 'MaxSavings' | 'Balanced' | 'HighQuality';
 
+/** Car copies for Backseat Cinema: where they're kept and how much room they take on the server. */
+export interface CarStorage {
+  Folder: string;
+  DefaultFolder: string;
+  FreeAfterDelivery: boolean;
+  MovingTo?: string | null;
+  Problem?: string | null;
+  OnServer: number;
+  OnServerBytes: number;
+  Freed: number;
+  FreedBytes: number;
+  DriveFreeBytes?: number | null;
+  DriveTotalBytes?: number | null;
+}
+
 export interface Settings {
   TargetCodec: TargetCodec;
   Preset: QualityPreset;

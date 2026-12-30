@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import type { QualityPreset, Settings, TargetCodec } from '../lib/types';
+import type { CarStorage, QualityPreset, Settings, TargetCodec } from '../lib/types';
+import { formatBytes } from '../lib/device';
 import { useApi, useAsync, useToast } from '../lib/ui';
 
 const hours = [-1, ...Array.from({ length: 24 }, (_, i) => i)];
@@ -107,7 +108,91 @@ export default function ManagerSettings() {
           {busy ? 'Saving…' : 'Save settings'}
         </button>
       </div>
+
+      <CarCopies />
     </div>
+  );
+}
+
+/** Car copies (Backseat Cinema): where they're kept, and whether the server lets go of them once the car has them. */
+function CarCopies() {
+  const api = useApi();
+  const toast = useToast();
+  const loaded = useAsync(() => api.mm.carStorage(), []);
+  const [folder, setFolder] = useState('');
+  const [free, setFree] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const c = loaded.data;
+
+  useEffect(() => {
+    if (!c) return;
+    setFolder(c.Folder === c.DefaultFolder ? '' : c.Folder);
+    setFree(c.FreeAfterDelivery);
+  }, [c]);
+
+  // While copies are moving, check back so the folder and any problem show up.
+  useEffect(() => {
+    if (!c?.MovingTo) return;
+    const t = setTimeout(() => api.mm.carStorage().then(loaded.setData).catch(() => {}), 3000);
+    return () => clearTimeout(t);
+  }, [c, api, loaded]);
+
+  if (loaded.error) return <div className="err-box">Couldn’t load the car copies: {loaded.error}</div>;
+  if (!c) return null;
+  const dirty = folder.trim() !== (c.Folder === c.DefaultFolder ? '' : c.Folder) || free !== c.FreeAfterDelivery;
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      const next: CarStorage = await api.mm.saveCarStorage(folder.trim(), free);
+      loaded.setData(next);
+      toast(folder.trim() && folder.trim() !== c.Folder ? 'Saved. The car copies are moving in the background.' : 'Saved');
+    } catch (e) {
+      toast((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section>
+      <h2 style={{ marginBottom: 6, marginTop: 16 }}>Car copies (Backseat Cinema)</h2>
+      <p className="muted" style={{ marginTop: 0, marginBottom: 16 }}>
+        On this server: {c.OnServer} {c.OnServer === 1 ? 'copy' : 'copies'}, {formatBytes(c.OnServerBytes)}.
+        {c.Freed > 0 && <> Already in the car and deleted here: {c.Freed}, {formatBytes(c.FreedBytes)} saved.</>}
+        {c.DriveFreeBytes != null && c.DriveTotalBytes != null && <> That drive has {formatBytes(c.DriveFreeBytes)} free of {formatBytes(c.DriveTotalBytes)}.</>}
+      </p>
+      <div className="settings-grid">
+        <Toggle
+          label="Delete the server’s copy once the car has it"
+          desc="Once every car player has downloaded and checked a show, it’s deleted here; the car keeps it. If a player ever loses one, it’s made again."
+          checked={free}
+          onChange={setFree}
+        />
+        <div className="field">
+          <label htmlFor="carfolder">Keep car copies in</label>
+          <input
+            id="carfolder"
+            className="input"
+            value={folder}
+            placeholder={c.DefaultFolder}
+            onChange={(e) => setFolder(e.target.value)}
+            spellCheck={false}
+          />
+          <div className="desc muted" style={{ marginTop: 6 }}>
+            A bigger drive or a NAS share, like D:\ReelForge\Car or \\nas\media\car. Blank: Jellyfin’s data folder.
+            Existing copies move there by themselves (new car copies wait until they’re moved).
+          </div>
+        </div>
+        {c.MovingTo && <div className="muted">Moving the car copies to {c.MovingTo}…</div>}
+        {c.Problem && <div className="err-box">{c.Problem}</div>}
+        <div>
+          <button className="btn primary" disabled={!dirty || busy} onClick={save}>
+            {busy ? 'Saving…' : 'Save car copies'}
+          </button>
+        </div>
+      </div>
+    </section>
   );
 }
 

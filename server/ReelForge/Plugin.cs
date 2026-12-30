@@ -89,6 +89,12 @@ public sealed class PluginConfiguration : BasePluginConfiguration
     /// <summary>Gets or sets how many car copies the GPU makes at once (1-6). The CPU (x265) always makes one at a time.</summary>
     public int CarConcurrentJobs { get; set; } = CarTrip.DefaultConcurrentJobs;
 
+    /// <summary>Gets or sets the folder car copies are kept in (a bigger drive, a NAS share). Blank: Jellyfin's data folder.</summary>
+    public string CarFilesFolder { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets a value indicating whether the server's car copy is deleted once every car player has it.</summary>
+    public bool CarFreeAfterDelivery { get; set; } = true;
+
     public ConversionSettings ToSettings() => new()
     {
         Codec = TargetCodec,

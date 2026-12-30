@@ -58,6 +58,14 @@ public sealed class CarItem
 
     public DateTime? ReadyUtc { get; set; }
 
+    /// <summary>
+    /// The server's copy was deleted because every car player has this exact copy (same SHA-256). The title stays
+    /// in the manifest, so the players keep it; if a player turns up without it, the copy is made again.
+    /// </summary>
+    public bool ServerCopyFreed { get; set; }
+
+    public DateTime? FreedUtc { get; set; }
+
     public bool PickedBy(string kid) => Kids.Contains(kid, StringComparer.OrdinalIgnoreCase);
 
     public CarItem Copy()
@@ -76,6 +84,9 @@ public sealed class CarDevice
     public DateTime LastSeenUtc { get; set; }
 
     public List<Guid> HaveItemIds { get; set; } = [];
+
+    /// <summary>Which copy of each title it has (newer players send this): item id → SHA-256.</summary>
+    public Dictionary<Guid, string> HaveSha256 { get; set; } = [];
 
     public long FreeBytes { get; set; }
 
@@ -99,12 +110,30 @@ internal sealed class CarTripState
     public Dictionary<string, CarDevice> Devices { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     public Dictionary<string, CarKid> Kids { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Where the copies are now (null: the default, beside this list). Differs from the setting while moving.</summary>
+    public string? FilesDir { get; set; }
 }
+
+/// <summary>Where the car copies are kept and how much room they take, for the settings page.</summary>
+public sealed record CarStorage(
+    string Folder,
+    string DefaultFolder,
+    bool FreeAfterDelivery,
+    string? MovingTo,
+    string? Problem,
+    int OnServer,
+    long OnServerBytes,
+    int Freed,
+    long FreedBytes,
+    long? DriveFreeBytes,
+    long? DriveTotalBytes);
 
 /// <summary>
 /// Car Trip: kids pick shows in FamilyHub, this service makes a 720p HEVC copy of each (on the GPU when it can),
 /// and the Backseat Cinema player in the car downloads the copies when it's on the home network.
-/// Copies live under the server's data folder and survive restarts; a copy is deleted once no kid has it picked.
+/// Copies live under the server's data folder (or a folder set in Settings) and survive restarts; a copy is deleted
+/// once no kid has it picked, and (by default) once every car player has it, to save room on the server.
 /// </summary>
 public sealed class CarTripService : BackgroundService
 {
@@ -114,13 +143,16 @@ public sealed class CarTripService : BackgroundService
     private readonly LibraryReader _reader;
     private readonly EncoderProbe _probe;
     private readonly ILogger<CarTripService> _logger;
-    private readonly string _dir;
+    private readonly string _dir; // where the list lives, and the copies by default
     private readonly string _stateFile;
     private readonly Dictionary<Guid, CancellationTokenSource> _running = new();
     private readonly Func<CarItem, CancellationToken, Task> _convert;
     private readonly Func<CancellationToken, Task<int>> _slots;
     private CarTripState _state;
     private volatile string? _problem;
+    private volatile string? _storageProblem;
+    private volatile string? _movingTo;
+    private DateTime _nextMoveTry = DateTime.MinValue;
     private TaskCompletionSource _pulse = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public CarTripService(LibraryReader reader, EncoderProbe probe, IApplicationPaths paths, ILogger<CarTripService> logger)
@@ -146,6 +178,33 @@ public sealed class CarTripService : BackgroundService
         _convert = convert ?? ConvertAsync;
         _slots = slots ?? SlotsAsync;
     }
+
+    /// <summary>How long a player can go unseen and still count: its copies must all be there before the server's go.</summary>
+    internal static readonly TimeSpan ActivePlayer = TimeSpan.FromDays(45);
+
+    /// <summary>The Settings' folder for car copies (blank: the default). Tests set their own.</summary>
+    internal Func<string?> FolderSetting { get; set; } = () => Plugin.Instance?.Configuration.CarFilesFolder;
+
+    /// <summary>Whether to delete the server's copy once every car player has it. Tests set their own.</summary>
+    internal Func<bool> FreeSetting { get; set; } = () => Plugin.Instance?.Configuration.CarFreeAfterDelivery ?? true;
+
+    /// <summary>Where the copies are right now.</summary>
+    internal string FilesDir
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _state.FilesDir ?? _dir;
+            }
+        }
+    }
+
+    /// <summary>Where the Settings say the copies should be.</summary>
+    internal string WantedDir => FolderSetting() is { Length: > 0 } f && Path.IsPathFullyQualified(f.Trim()) ? Path.GetFullPath(f.Trim()) : _dir;
+
+    private static bool SameDir(string a, string b) =>
+        string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(a)), Path.TrimEndingDirectorySeparator(Path.GetFullPath(b)), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
     /// <summary>How many car copies the GPU makes at once. Quadro cards have no NVENC session limit; 1 when it's x265 on the CPU.</summary>
     public static int GpuJobs => Math.Clamp(Plugin.Instance?.Configuration.CarConcurrentJobs ?? CarTrip.DefaultConcurrentJobs, 1, 6);
@@ -363,7 +422,174 @@ public sealed class CarTripService : BackgroundService
         {
             device.LastSeenUtc = DateTime.UtcNow;
             _state.Devices[device.Name] = device;
+
+            // A player without a copy the server has let go of (a new drive, a second car): make it again.
+            bool remake = false;
+            foreach (var i in _state.Items.Where(i => i.State == CarFileState.Ready && i.ServerCopyFreed && !Has(device, i)))
+            {
+                _logger.LogInformation("ReelForge: {Player} doesn't have {Title}; making its car copy again", device.Name, i.Title);
+                i.State = CarFileState.Waiting;
+                i.ServerCopyFreed = false;
+                i.FreedUtc = null;
+                i.Progress = 0;
+                remake = true;
+            }
+
             Save();
+            if (remake)
+            {
+                Wake();
+            }
+        }
+
+        FreeDelivered();
+    }
+
+    /// <summary>Whether a player has this exact copy: the same SHA-256 when it says, else it reported after the copy was made.</summary>
+    private static bool Has(CarDevice d, CarItem i) =>
+        d.HaveItemIds.Contains(i.ItemId)
+        && (d.HaveSha256.TryGetValue(i.ItemId, out var sha)
+            ? string.Equals(sha, i.Sha256, StringComparison.OrdinalIgnoreCase)
+            : i.ReadyUtc is { } ready && d.LastSeenUtc > ready);
+
+    /// <summary>
+    /// Deletes the server's copy of every title that each car player (seen in the last 45 days) already has, when
+    /// the setting is on. With no player seen, nothing is deleted.
+    /// </summary>
+    internal void FreeDelivered()
+    {
+        if (!FreeSetting())
+        {
+            return;
+        }
+
+        var delete = new List<string>();
+        lock (_gate)
+        {
+            var players = _state.Devices.Values.Where(d => DateTime.UtcNow - d.LastSeenUtc < ActivePlayer).ToList();
+            if (players.Count == 0)
+            {
+                return;
+            }
+
+            foreach (var i in _state.Items.Where(i => i.State == CarFileState.Ready && !i.ServerCopyFreed && i.Sha256 is not null))
+            {
+                if (players.All(d => Has(d, i)))
+                {
+                    i.ServerCopyFreed = true;
+                    i.FreedUtc = DateTime.UtcNow;
+                    delete.Add(FinalPath(i.ItemId));
+                    _logger.LogInformation("ReelForge: every car player has {Title}; deleting the server's copy", i.Title);
+                }
+            }
+
+            if (delete.Count > 0)
+            {
+                Save();
+            }
+        }
+
+        delete.ForEach(TryDelete);
+    }
+
+    /// <summary>Whether the manifest should list it: ready here, or let go of because the players have it.</summary>
+    public bool InManifest(CarItem i) => i.State == CarFileState.Ready && i.Sha256 is not null && (i.ServerCopyFreed || ReadyFile(i.ItemId) is not null);
+
+    /// <summary>Where the copies are kept and how much room they take.</summary>
+    public CarStorage Storage()
+    {
+        List<CarItem> items;
+        lock (_gate)
+        {
+            items = _state.Items.Where(i => i.State == CarFileState.Ready).Select(i => i.Copy()).ToList();
+        }
+
+        string dir = FilesDir;
+        var here = items.Where(i => !i.ServerCopyFreed && File.Exists(FinalPath(i.ItemId))).ToList();
+        var freed = items.Where(i => i.ServerCopyFreed).ToList();
+        long? free = null, total = null;
+        try
+        {
+            var drive = new DriveInfo(Path.GetPathRoot(dir) ?? dir);
+            free = drive.AvailableFreeSpace;
+            total = drive.TotalSize;
+        }
+        catch (Exception)
+        {
+            // a network share may not say
+        }
+
+        return new CarStorage(dir, _dir, FreeSetting(), _movingTo, _storageProblem, here.Count, here.Sum(i => i.SizeBytes), freed.Count, freed.Sum(i => i.SizeBytes), free, total);
+    }
+
+    /// <summary>Wakes the worker after a settings change (a new folder to move to, or freeing turned on).</summary>
+    public void SettingsChanged()
+    {
+        _nextMoveTry = DateTime.MinValue;
+        _storageProblem = null;
+        FreeDelivered();
+        Wake();
+    }
+
+    /// <summary>
+    /// Moves every copy to <paramref name="to"/>, one at a time (copied, then the old one deleted), then switches over.
+    /// If the folder can't be used (a share that's offline, no room), the copies stay where they are and it tries again later.
+    /// </summary>
+    private void MoveFiles(string to)
+    {
+        string from = FilesDir;
+        _movingTo = to;
+        try
+        {
+            Directory.CreateDirectory(to);
+            string probe = Path.Combine(to, ".reelforge-write-test");
+            File.WriteAllText(probe, "ok");
+            File.Delete(probe);
+
+            var names = Directory.Exists(from) ? Directory.EnumerateFiles(from, "*.mp4").Where(f => !f.EndsWith(".part.mp4", StringComparison.OrdinalIgnoreCase)).ToList() : [];
+            long need = names.Sum(f => new FileInfo(f).Length);
+            try
+            {
+                var drive = new DriveInfo(Path.GetPathRoot(to) ?? to);
+                if (!string.Equals(Path.GetPathRoot(to), Path.GetPathRoot(from), StringComparison.OrdinalIgnoreCase) && drive.AvailableFreeSpace < need + (1L << 30))
+                {
+                    throw new IOException($"Not enough room in {to}: the car copies need {need / 1e9:0.0} GB.");
+                }
+            }
+            catch (ArgumentException)
+            {
+                // a share that won't say how big it is: just try
+            }
+
+            _logger.LogInformation("ReelForge: moving {Count} car copies from {From} to {To}", names.Count, from, to);
+            foreach (var f in names)
+            {
+                string dest = Path.Combine(to, Path.GetFileName(f));
+                string tmp = dest + ".moving";
+                File.Copy(f, tmp, overwrite: true);
+                File.Move(tmp, dest, overwrite: true);
+                File.Delete(f);
+            }
+
+            lock (_gate)
+            {
+                _state.FilesDir = SameDir(to, _dir) ? null : to;
+                Save();
+            }
+
+            _storageProblem = null;
+            _logger.LogInformation("ReelForge: car copies are now in {To}", to);
+        }
+        catch (Exception ex)
+        {
+            _storageProblem = $"Couldn't move the car copies to {to}: {ex.Message} They stay in {from} for now; it tries again in 10 minutes.";
+            _nextMoveTry = DateTime.UtcNow.AddMinutes(10);
+            _logger.LogWarning(ex, "ReelForge: couldn't move the car copies to {To}", to);
+        }
+        finally
+        {
+            _movingTo = null;
+            Wake();
         }
     }
 
@@ -376,7 +602,7 @@ public sealed class CarTripService : BackgroundService
             foreach (var i in _state.Items)
             {
                 if (i.State == CarFileState.Converting
-                    || (i.State == CarFileState.Ready && !File.Exists(FinalPath(i.ItemId)))
+                    || (i.State == CarFileState.Ready && !i.ServerCopyFreed && !File.Exists(FinalPath(i.ItemId)))
                     || (i.State == CarFileState.Failed && i.Error == OldNoEncoderError))
                 {
                     i.State = CarFileState.Waiting;
@@ -389,6 +615,7 @@ public sealed class CarTripService : BackgroundService
         }
 
         CleanStrays();
+        FreeDelivered();
         var tasks = new List<Task>();
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -402,6 +629,23 @@ public sealed class CarTripService : BackgroundService
                 break;
             }
 
+            // The Settings moved the copies' folder: once nothing is converting, move them; meanwhile start nothing new.
+            bool move = !SameDir(WantedDir, FilesDir);
+            if (move && DateTime.UtcNow >= _nextMoveTry)
+            {
+                bool idle;
+                lock (_gate)
+                {
+                    idle = _running.Count == 0;
+                }
+
+                if (idle)
+                {
+                    await Task.Run(() => MoveFiles(WantedDir), stoppingToken).ConfigureAwait(false);
+                    continue;
+                }
+            }
+
             CarItem? next = null;
             CancellationTokenSource? cts = null;
             Task pulse;
@@ -409,7 +653,7 @@ public sealed class CarTripService : BackgroundService
             {
                 // Taken before looking for work, so a pick made after this look still wakes the wait below.
                 pulse = _pulse.Task;
-                if (_running.Count < slots && NextWaiting(_state.Items) is { } item)
+                if (!(move && _storageProblem is null) && _running.Count < slots && NextWaiting(_state.Items) is { } item)
                 {
                     next = item;
                     next.State = CarFileState.Converting;
@@ -464,7 +708,7 @@ public sealed class CarTripService : BackgroundService
 
     private async Task ConvertAsync(CarItem item, CancellationToken ct)
     {
-        string part = Path.Combine(_dir, item.ItemId.ToString("N") + ".part.mp4");
+        string part = Path.Combine(FilesDir, item.ItemId.ToString("N") + ".part.mp4");
         try
         {
             var file = _reader.ReadOne(item.ItemId, item.MediaSourceId) ?? _reader.ReadVersions(item.ItemId).FirstOrDefault()
@@ -509,6 +753,8 @@ public sealed class CarTripService : BackgroundService
                 live.SizeBytes = size;
                 live.Sha256 = hash;
                 live.ReadyUtc = DateTime.UtcNow;
+                live.ServerCopyFreed = false;
+                live.FreedUtc = null;
                 live.Error = null;
                 Save();
             }
@@ -578,7 +824,7 @@ public sealed class CarTripService : BackgroundService
         }
     }
 
-    internal string FinalPath(Guid itemId) => Path.Combine(_dir, itemId.ToString("N") + ".mp4");
+    internal string FinalPath(Guid itemId) => Path.Combine(FilesDir, itemId.ToString("N") + ".mp4");
 
     private static async Task<string> Sha256Async(string path, CancellationToken ct)
     {
@@ -598,7 +844,7 @@ public sealed class CarTripService : BackgroundService
                 keep = _state.Items.Select(i => Path.GetFileName(FinalPath(i.ItemId))).ToHashSet(StringComparer.OrdinalIgnoreCase);
             }
 
-            foreach (var f in Directory.EnumerateFiles(_dir, "*.mp4"))
+            foreach (var f in Directory.EnumerateFiles(FilesDir, "*.mp4"))
             {
                 if (!keep.Contains(Path.GetFileName(f)))
                 {
