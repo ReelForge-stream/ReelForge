@@ -1,5 +1,5 @@
 import type {
-  ActiveSession, ActivityEntry, AdminUser, DupGroup, HeldFile, Item, Job, MediaSource, Overview, ScheduledTask, Session, Settings,
+  ActiveSession, ActivityEntry, AdminUser, CarStorage, DupGroup, HeldFile, Item, Job, MediaSource, Overview, ScheduledTask, Session, Settings,
   SpaceSaverResult, SystemInfo, User, UserPolicy, VirtualFolder, DownloadJob, DownloadOptions, WatchHistoryResult, SavingsResult, AgentsResult, TvsResult, Ratings,
   PartySnapshot, PartyPreview,
 } from './types';
@@ -621,6 +621,8 @@ export class Api {
     cancelScan: (id: string) => this.post(`/ReelForge/Scans/${id}/Cancel`),
     settings: () => this.get<Settings>('/ReelForge/Settings'),
     saveSettings: (s: Settings) => this.post<Settings>('/ReelForge/Settings', s),
+    carStorage: () => this.get<CarStorage>('/ReelForge/Car/Storage'),
+    saveCarStorage: (Folder: string, FreeAfterDelivery: boolean) => this.post<CarStorage>('/ReelForge/Car/Storage', { Folder, FreeAfterDelivery }),
     enableStreamingGpu: () => this.post('/ReelForge/Gpu/EnableStreamingAcceleration'),
     refreshGpu: () => this.post('/ReelForge/Gpu/Refresh'),
   };

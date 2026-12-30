@@ -96,7 +96,12 @@ Kids pick shows in [FamilyHub](https://github.com/thefamilyhub-online/familyhub)
 - **Allowance:** each kid gets **45 hours** of picks. A whole season goes in all at once or not at all. A title two kids both pick is stored once but counts for both.
 - **The copy:** 720p **HEVC** (8-bit Main, what the Raspberry Pi 5 decodes in hardware), stereo AAC, MP4, about 0.75 GB an hour. Made on the GPU (NVENC), or with x265 if the card can't.
 - **Starts the moment a kid picks.** The GPU makes **3 copies at once** (`CarConcurrentJobs`, 1-6; the CPU does one at a time), in the order kids picked them, a season's episodes in order. The player downloads in that order too, so the first picks are in the car first.
-- Copies live in `<data>\reelforge\car\` and are deleted once no kid has them picked. The player checks each download against its SHA-256.
+- Copies live in `<data>\reelforge\car\` (Settings → *Car copies* can move them to a bigger drive or a NAS share; they move by
+  themselves) and are deleted once no kid has them picked. The player checks each download against its SHA-256.
+- To save room, the server's copy is also deleted once every car player (seen in the last 45 days) has that exact copy; the
+  manifest keeps listing it, so the players keep theirs. A player that turns up without one gets it made again. Turn it off
+  in Settings → *Car copies*. Don't delete the files by hand: a copy missing without this bookkeeping drops off the
+  manifest, and the players delete theirs too.
 - Both FamilyHub and the player sign in with a server **API key** (Server settings → API Keys). Make one for each.
 - Settings (`CarAllowanceHours`, `CarRatings`, `CarConcurrentJobs`) are in the module's configuration.
 

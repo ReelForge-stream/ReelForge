@@ -161,6 +161,20 @@ let held: HeldFile[] = [
   { Id: 'h2', Title: 'Marigold Avenue (2023)', OriginalPath: 'E:\\Downloads\\Marigold.Avenue.2023.720p.mkv', HeldPath: 'E:\\.reelforge-holding\\…', SizeBytes: 3.2 * GB, Reason: 'Duplicate', HeldAtUtc: new Date(Date.now() - 4 * 864e5).toISOString() },
 ];
 
+let carStorage = {
+  Folder: 'C:\\ProgramData\\Jellyfin\\Server\\data\\reelforge\\car',
+  DefaultFolder: 'C:\\ProgramData\\Jellyfin\\Server\\data\\reelforge\\car',
+  FreeAfterDelivery: true,
+  MovingTo: null,
+  Problem: null,
+  OnServer: 7,
+  OnServerBytes: 5.4e9,
+  Freed: 112,
+  FreedBytes: 61.8e9,
+  DriveFreeBytes: 9.6e9,
+  DriveTotalBytes: 476e9,
+};
+
 let settings: Settings = {
   TargetCodec: 'Hevc', Preset: 'Balanced', IncludeHdr: false, HoldingDays: 14, PauseWhileStreaming: true,
   WindowStartHour: 23, WindowEndHour: 7, MaxConcurrentJobs: 1,
@@ -533,6 +547,10 @@ async function handle(method: string, path: string, body: unknown): Promise<unkn
   if (p === '/ReelForge/Holding/EmptyAll') { const b = held.reduce((a, h) => a + h.SizeBytes, 0); held = []; return { FreedBytes: b }; }
   if (p.startsWith('/ReelForge/Holding/')) { held = held.filter((h) => h.Id !== p.split('/')[3]); return undefined; }
   if (p === '/ReelForge/Settings') { if (method === 'POST') settings = body as Settings; return settings; }
+  if (p === '/ReelForge/Car/Storage') {
+    if (method === 'POST') { const b = body as { Folder: string; FreeAfterDelivery: boolean }; carStorage = { ...carStorage, Folder: b.Folder || carStorage.DefaultFolder, FreeAfterDelivery: b.FreeAfterDelivery }; }
+    return carStorage;
+  }
   if (p === '/ReelForge/Gpu/EnableStreamingAcceleration') { gpuStreaming = true; return {}; }
   if (p === '/ReelForge/Gpu/Refresh') return space.Encoder;
   throw new Error(`demo: no handler for ${method} ${path}`);

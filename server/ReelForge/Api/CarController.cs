@@ -75,7 +75,10 @@ public sealed record CarManifestKidDto(string Kid, string? Name, string? Color);
 
 public sealed record CarManifestDto(DateTime GeneratedUtc, IReadOnlyList<CarManifestItemDto> Items, int Pending, IReadOnlyList<CarManifestKidDto> Kids);
 
-public sealed record CarDeviceReport([Required] string Name, IReadOnlyList<Guid>? HaveItemIds, long FreeBytes, long TotalBytes, string? Version);
+public sealed record CarDeviceReport([Required] string Name, IReadOnlyList<Guid>? HaveItemIds, long FreeBytes, long TotalBytes, string? Version, IReadOnlyDictionary<string, string>? HaveSha256 = null);
+
+/// <summary>Where car copies are kept, and whether the server's copy goes once the car has it.</summary>
+public sealed record CarStorageRequest(string? Folder, bool FreeAfterDelivery);
 
 /// <summary>
 /// Car Trip API, used by FamilyHub (kids pick shows) and the Backseat Cinema player (downloads them).
@@ -283,7 +286,8 @@ public sealed class CarController : ControllerBase
     {
         var items = _car.Items();
         // In pick order (a season's episodes in order): the player downloads in this order, first picks first.
-        var ready = items.Where(i => i.State == CarFileState.Ready && i.Sha256 is not null && _car.ReadyFile(i.ItemId) is not null)
+        // Copies the server let go of (every player has them) stay listed, so the players keep them.
+        var ready = items.Where(_car.InManifest)
             .OrderBy(i => i, PickOrder.Instance)
             .Select(i => new CarManifestItemDto(
                 i.ItemId,
@@ -331,8 +335,52 @@ public sealed class CarController : ControllerBase
             FreeBytes = Math.Max(0, report.FreeBytes),
             TotalBytes = Math.Max(0, report.TotalBytes),
             Version = report.Version is { Length: <= 40 } v ? v : null,
+            HaveSha256 = (report.HaveSha256 ?? new Dictionary<string, string>())
+                .Take(5000)
+                .Where(p => p.Value is { Length: 64 })
+                .Select(p => (Ok: Guid.TryParse(p.Key, out var id), Id: id, Sha: p.Value.ToLowerInvariant()))
+                .Where(p => p.Ok)
+                .GroupBy(p => p.Id)
+                .ToDictionary(g => g.Key, g => g.First().Sha),
         });
         return NoContent();
+    }
+
+    /// <summary>Where the car copies are, how much room they take here, and how much was freed because the car has them.</summary>
+    [HttpGet("Storage")]
+    public CarStorage Storage() => _car.Storage();
+
+    /// <summary>Moves the car copies to another folder (in the background) and turns freeing on or off.</summary>
+    [HttpPost("Storage")]
+    public ActionResult<CarStorage> SaveStorage([FromBody] CarStorageRequest req)
+    {
+        string folder = req.Folder?.Trim() ?? string.Empty;
+        if (folder.Length > 0)
+        {
+            if (!Path.IsPathFullyQualified(folder))
+            {
+                return BadRequest("Use a full path, like D:\\ReelForge\\Car or \\\\nas\\media\\car.");
+            }
+
+            try
+            {
+                Directory.CreateDirectory(folder);
+                string probe = Path.Combine(folder, ".reelforge-write-test");
+                System.IO.File.WriteAllText(probe, "ok");
+                System.IO.File.Delete(probe);
+            }
+            catch (Exception ex)
+            {
+                return BadRequest($"The server can't write to {folder}: {ex.Message}");
+            }
+        }
+
+        var c = Plugin.Instance!.Configuration;
+        c.CarFilesFolder = folder;
+        c.CarFreeAfterDelivery = req.FreeAfterDelivery;
+        Plugin.Instance.SaveConfiguration();
+        _car.SettingsChanged();
+        return _car.Storage();
     }
 
     private List<Episode> EpisodesOf(Guid seriesId) =>
